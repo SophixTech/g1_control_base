@@ -101,6 +101,13 @@ class ModelVLA:
             raise ValueError('V2 language must contain one task string')
         observation = {'observation.state': np.array(state[:16], dtype=np.float32, copy=True),
                        'task': language[0]}
+        if 'rtc_known_actions' in obs:
+            if not hasattr(self.policy, '_prepare_rtc_input'):
+                raise RuntimeError('RTC requires the lingbot-vla experiment/rtc-v2 model source')
+            prefix = np.asarray(obs['rtc_known_actions'], dtype=np.float32)
+            if prefix.ndim != 2 or prefix.shape[1] != 16 or not 0 < prefix.shape[0] <= self.chunk_size:
+                raise ValueError('RTC prefix must have shape (1..chunk_size, 16)')
+            observation['rtc_known_actions'] = prefix.copy()
         for source, target in self.CAMERA_KEYS.items():
             observation[target] = self.image_profile.apply(source, obs[source])
         response = self.policy.infer(observation)

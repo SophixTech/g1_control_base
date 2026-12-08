@@ -25,6 +25,7 @@ def get_client_config():
     # Note: Don't define any new fields in root dict, please define them in the respective sub-configs.
     config = ConfigDict()
     config.rdm = get_rdm_config()
+    config.rtc = ConfigDict(dict(enabled=False, expected_latency_s=0.16, max_prefix_steps=12))
     config.intra_chunk = get_intra_chunk_config()
     config.inter_chunk = get_inter_chunk_config()
     config.controller = get_controller_config()

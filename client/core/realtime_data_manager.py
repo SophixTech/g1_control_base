@@ -56,6 +56,7 @@ class RealtimeDataManager():
         # latter -- two different locks, i.e. no mutual exclusion at all. All
         # action-related fields now live under a single lock.
         self.action_lock = threading.Lock()
+        self.submitted_actions = deque(maxlen=2048)
         self.observe_thread_lock = threading.Lock()
         # Condition variable to wait/notify on action index / chunk updates
         self.action_cond = threading.Condition(self.action_lock)
@@ -346,6 +347,15 @@ class RealtimeDataManager():
         currt_vel = vel_chunk[:, idx].copy() if vel_chunk is not None and idx is not None else None
         currt_acc = acc_chunk[:, idx].copy() if acc_chunk is not None and idx is not None else None
         return currt_act, currt_vel, currt_acc
+
+    def record_submitted_action(self, action, monotonic_time):
+        with self.action_lock:
+            self.submitted_actions.append((float(monotonic_time), np.asarray(action, dtype=np.float32).copy()))
+
+    def get_rtc_snapshot(self):
+        with self.action_lock:
+            fitted = self.action_chunk_fitted.copy() if self.action_chunk_fitted is not None else None
+            return list(self.submitted_actions), fitted, self.action_chunk_index
     def get_action_fitted(self, mode='control', with_trace=False):
         """Get the current action (fitted and raw) indexed by action_chunk_index.
 
@@ -460,6 +470,7 @@ class RealtimeDataManager():
             self.acc_chunk_fitted = None
             self.timestamps_fitted = None
             self.action_chunk_index = None
+            self.submitted_actions.clear()
             self.prob_progress = None
             self.mode = 'control'
             self.init_observe_timestamp = None

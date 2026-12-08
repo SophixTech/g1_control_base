@@ -47,6 +47,10 @@ rdm:
   max_len: 100
   mode: async
   observe_fps_window_size: 10
+rtc:
+  enabled: false
+  expected_latency_s: 0.16
+  max_prefix_steps: 12
 record:
   auto: false
   evaluation:

@@ -668,6 +668,10 @@ class VLAClient(ConveyorControlMixin):
                             self.robot.control_robot(action_fitted, trace_context=trace_context, **delay_options)
                         else:
                             self.robot.control_robot(action_fitted, **delay_options)
+                        rtc_config = getattr(self.config, 'rtc', None)
+                        if rtc_config is not None and rtc_config.get('enabled', False):
+                            self.realtime_data_manager.record_submitted_action(
+                                action_fitted, time.perf_counter())
             except Exception as exc:
                 self._stop_control_thread_on_error()
                 if self.conveyor_gate.enabled:
@@ -1139,6 +1143,26 @@ class VLAClient(ConveyorControlMixin):
             for frame in frames:
                 if isinstance(frame, dict) and isinstance(frame.get('obs'), dict):
                     frame['obs']['language'] = [language]
+        rtc_config = getattr(self.config, 'rtc', None)
+        for frame in (data if isinstance(data, list) else [data]):
+            if isinstance(frame, dict) and isinstance(frame.get('obs'), dict):
+                frame['obs'].pop('rtc_known_actions', None)
+        if rtc_config is not None and rtc_config.get('enabled', False) and self.is_control_thread_running:
+            from client.core.rtc_prefix import build_rtc_prefix
+            frames = data if isinstance(data, list) else [data]
+            frame = frames[-1]
+            now = time.perf_counter()
+            submitted, fitted, current_index = self.realtime_data_manager.get_rtc_snapshot()
+            prefix = build_rtc_prefix(
+                float(frame['loc_timestamp']), now,
+                float(rtc_config.expected_latency_s),
+                1.0 / float(self.config.controller.raw_fps),
+                float(self.config.controller.period) / 1000.0,
+                submitted, fitted, current_index,
+                max_steps=int(rtc_config.max_prefix_steps),
+            )
+            if prefix is not None:
+                frame['obs']['rtc_known_actions'] = prefix
         request_id = self._next_request_id()
         request_ns = time.perf_counter_ns()
         # start_time = time.time()
