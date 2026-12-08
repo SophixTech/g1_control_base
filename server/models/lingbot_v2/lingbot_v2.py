@@ -78,7 +78,8 @@ class ModelVLA:
 
         self.policy = V2Policy(
             path_to_pi_model=str(checkpoint), robot_norm_path=str(norm),
-            use_length=self.chunk_size, chunk_ret=True, use_compile=False,
+            use_length=self.chunk_size, chunk_ret=True,
+            use_compile=config.get('use_compile', False),
         )
         # Native sample_actions reads model.config.num_steps at inference time.
         self.policy.config.num_steps = config['num_denoising_step']

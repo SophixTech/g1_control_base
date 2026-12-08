@@ -99,6 +99,8 @@ def parse_args():
     parser.add_argument('--chunk_size', type=int, choices=[25, 50],
                         help='LingBot action horizon; must match the checkpoint')
     parser.add_argument('--num_denoising_step', type=int, help='LingBot denoising iterations')
+    parser.add_argument('--use_compile', action='store_true',
+                        help='LingBot V2: compile model with PyTorch (slow first inference)')
     parser.add_argument('--image_profile', choices=['original', 'crop_1016'],
                         help='ORI/NEWARTI/V2/ECOT-V2 camera preprocessing (default: original)')
     parser.add_argument('--image-mask-enabled', action=argparse.BooleanOptionalAction, default=None,
@@ -202,6 +204,11 @@ def override_config_with_args(config, args):
             if value is not None:
                 config.models.lingbot_ecot_v2[key] = value
         config.max_infer_workers = 1
+
+    if args.use_compile:
+        if config.models.type != ModelType.LINGBOT_V2:
+            raise ValueError('--use_compile is supported only for lingbot_v2')
+        config.models.lingbot_v2.use_compile = True
 
     for key in ('image_mask_enabled', 'image_mask_path', 'image_mask_camera'):
         value = getattr(args, key, None)
