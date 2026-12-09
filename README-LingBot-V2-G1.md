@@ -57,13 +57,13 @@ run/
 scripts/run_lingbot_v2_g1_client.sh
 ```
 
-网页地址为 `http://127.0.0.1:9002`，客户端配置是 `conf/lingbot_v2_package.yaml`。启动网页不会自动切换机器人模式。2026-11-02 已按 ORI V1 当前部署 YAML 对齐：`rdm.mode=async`、块内 `fitting`、块间 `smooth_velocity`，speed=1.3、wait_time=10 ms、控制周期=3.75 ms。启用左臂保持和夹爪零阶保持，关闭右夹爪四次方映射，夹爪延迟=0 点、下发分频=9。左臂 Default 使用 `robot_pose_20261102_211041.txt` 的前七个关节角，腰部 Default 高度为 46.677994 cm。
+网页地址为 `http://127.0.0.1:9002`，客户端配置是 `conf/lingbot_v2_package.yaml`。启动网页不会自动切换机器人模式。2026-11-02 已按 ORI V1 当前部署 YAML 对齐：`rdm.mode=async`、块内 `fitting`、块间 `smooth_velocity`，speed=1.3、wait_time=10 ms、控制周期=3.75 ms。启用夹爪零阶保持，关闭右夹爪四次方映射，夹爪延迟=0 点、下发分频=9。左臂 Default 使用 `robot_pose_20261102_211041.txt` 的前七个关节角，腰部 Default 高度为 46.677994 cm。
 
 V2 配置是独立副本，之后编辑 V1 不会自动影响 V2。除独立的任务 JSON 路径和录制目录 `data/lingbot_v2_package` 外，其余 YAML 参数均与此次 V1 文件一致，包括记录 action_shape=22（记录器会对较短动作补零）。这只是客户端配置对齐，V2 的模型源码、Python 环境、权重、归一化和图像预处理实现仍由 V2 入口负责。重启客户端后加载；修改配置本身不会发送机器人运动指令。
 
 `conf/lingbot_v2_package_language.json` 已按此次训练的 `data.task_prompt` 改为 `Cross-belt sorter feeding`。图像默认 `--image_profile original`；仅当该 checkpoint 使用对应裁剪数据训练时，选择 `--image_profile crop_1016`。
 
-此 checkpoint 的 `right_arm_loss_only=false`，但客户端 `hold_left_arm=true`，执行时会覆盖模型输出的左臂七维。确认本体任务是否需要左臂运动后再决定是否关闭保持。录制配置的 `action_shape=22` 是客户端录制布局，模型输出仍为 16 维。原始 `train.yaml` 中的 `/Data/...` 是训练机路径；启动脚本通过 `QWEN3VL_PATH` 覆盖 tokenizer 路径，并通过 `--norm_path` 覆盖统计路径。
+部署记录中此 checkpoint 的训练选项为 `right_arm_loss_only=false`。执行时双臂目标均取自模型预测并经过客户端轨迹处理。录制配置的 `action_shape=22` 是客户端录制布局，模型输出仍为 16 维。原始 `train.yaml` 中的 `/Data/...` 是训练机路径；启动脚本通过 `QWEN3VL_PATH` 覆盖 tokenizer 路径，并通过 `--norm_path` 覆盖统计路径。
 
 本机 RTX 4090 使用该 step31000 权重及合成观测完成离线推理：加载约 30 秒，GPU 峰值约 13.02 GB，输出为有限的 `(50, 16)`。预热后每档连续 12 次推理，中位耗时：10 步约 333 ms（3.0 Hz）、5 步约 191 ms（5.2 Hz）、3 步约 133 ms（7.5 Hz）。这些是模型适配器单进程吞吐，不包含相机采集、ZMQ 和客户端调度；降低去噪步数的动作质量尚未验证。可用 `--num_denoising_step 5` 做下一档速度试验，保持 `--chunk_size 50` 与训练配置一致。
 

@@ -45,7 +45,6 @@ class RobotBody(RobotBase):
         self._gripper_vmin = 35.0
         self._gripper_vmax = 120.0
 
-        self._left_arm_hold_position = None
         self._gripper_delay = GripperDelay()
         self.gripper_count = 0
         self._policy_control_ready = False
@@ -119,19 +118,6 @@ class RobotBody(RobotBase):
             self._trace_feedback_stamp = stamp
             trace.record('feedback', device_stamp_ns=int(stamp), q=float(arm[trace.joint]))
 
-    def get_policy_left_arm_hold_position(self):
-        """Keep the last manual/reset target; otherwise latch initial feedback."""
-        if not self.config.get('hold_left_arm', False):
-            return None
-        if self._left_arm_hold_position is None:
-            arm, stamp = self.robot.arm_joint_states()
-            self._check_fresh(stamp, 'arm state')
-            arm = np.asarray(arm, dtype=float)
-            if arm.shape != (14,) or not np.isfinite(arm).all():
-                raise RuntimeError('arm state must contain 14 finite values')
-            self._left_arm_hold_position = arm[:7].copy()
-        return self._left_arm_hold_position.tolist()
-
     def set_right_gripper_quartic_enabled(self, enabled):
         """Apply the UI setting inside the hardware worker process."""
         if not isinstance(enabled, bool):
@@ -147,11 +133,7 @@ class RobotBody(RobotBase):
             raise RuntimeError('Call prepare_policy_control() before enabling G1 policy control')
         send_gripper = self.gripper_count % self.config['gripper_freq'] == 0
         self._check_live_status()
-        arm_command = action[:14].copy()
-        hold = self.get_policy_left_arm_hold_position()
-        if hold is not None:
-            arm_command[:7] = hold
-        self._send_arm_command(arm_command.tolist(), trace_context, source='policy')
+        self._send_arm_command(action[:14].tolist(), trace_context, source='policy')
         delayed = self._gripper_delay.sample(action[14:16], time.monotonic(), gripper_delay_s)
         if send_gripper and delayed is not None:
             left = float(np.clip(delayed[0], 0.0, 1.0))
@@ -216,8 +198,6 @@ class RobotBody(RobotBase):
         """
         if 'arm' in data:
             self._send_arm_command(data['arm'])
-            # Manual/Reset moves establish the target; policy never changes it.
-            self._left_arm_hold_position = np.asarray(data['arm'][:7], dtype=float).copy()
         if 'gripper' in data:
             self._send_gripper_command(data['gripper'], source='manual_or_reset')
         if 'hand_as_gripper' in data:

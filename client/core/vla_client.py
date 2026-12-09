@@ -1090,13 +1090,7 @@ class VLAClient(ConveyorControlMixin):
             loc_timestamp = action_raw['loc_timestamp']
             # Generate action and timestamp chunks
             period = self.observe_period
-            left_arm_hold = None
-            if hasattr(self.robot, 'get_policy_left_arm_hold_position'):
-                left_arm_hold = self.robot.get_policy_left_arm_hold_position()
             for index, action in enumerate(pred_action):
-                if left_arm_hold is not None:
-                    action = np.array(action, copy=True)
-                    action[:7] = left_arm_hold
                 action_chunk.append(action)
                 timestamp_chunk.append(period * index)
             trace = getattr(self, 'joint_trace', None)
