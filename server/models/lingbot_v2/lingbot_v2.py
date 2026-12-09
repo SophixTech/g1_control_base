@@ -43,6 +43,16 @@ class ModelVLA:
         # Native V2 reads the run YAML three levels above hf_ckpt.
         training_path = checkpoint.parent.parent.parent / 'lingbotvla_cli.yaml'
         training = yaml.safe_load(training_path.read_text())
+        # Let the transport apply checkpoint camera masks before cropping or resizing.
+        training_data = training.get('data') or {}
+        self.image_mask_defaults = {
+            key: training_data[key]
+            for key in ('image_mask_enabled', 'image_mask_path', 'image_mask_camera')
+            if key in training_data
+        }
+        mask_path = self.image_mask_defaults.get('image_mask_path')
+        if mask_path:
+            self.image_mask_defaults['image_mask_path'] = str(repo / Path(mask_path).expanduser())
         horizon = training['train'].get('chunk_size', training['model'].get('chunk_size', 50))
         if self.chunk_size != horizon:
             raise ValueError(f'V2 chunk_size={self.chunk_size} differs from training horizon={horizon}')

@@ -251,7 +251,7 @@ Open-RAIL 采用 **服务端-客户端分布式架构**，推理主链路与可�
 ├── data/                   # 本地数据、媒体资源和录制输出
 │   ├── media/              # 演示视频、架构图和可视化示意图
 │   └── README.md           # 数据目录说明
-├── test/                   # 测试/实验
+├── tmp/                    # 测试/实验
 ├── run_server.py           # Server 启动入口
 ├── run_web_client.py       # Web Client 启动入口
 ├── pyproject.toml          # 包元数据与运行时依赖

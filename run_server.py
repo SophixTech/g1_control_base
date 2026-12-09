@@ -2,6 +2,7 @@ import time
 import argparse
 import threading
 from datetime import datetime
+from server.utils.image_mask import CAMERAS
 from conf.models_conf import ModelType
 from conf.server_conf import get_vla_server_config
 from server.core.vla_server import VLAServer
@@ -61,21 +62,6 @@ def get_model(config):
     elif config.type == ModelType.WALLX:
         from server.models.wallx import ModelVLA as WallX
         return WallX(config.wallx)
-    elif config.type == ModelType.LINGBOT_VLA:
-        from server.models.lingbot_vla import ModelVLA as LingBot
-        return LingBot(config.lingbot_vla)
-    elif config.type == ModelType.LINGBOT_ECOT:
-        from server.models.lingbot_ecot import ModelVLA as LingBotECOT
-        return LingBotECOT(config.lingbot_ecot)
-    elif config.type == ModelType.LINGBOT_ORI:
-        from server.models.lingbot_ori import ModelVLA as LingBotORI
-        return LingBotORI(config.lingbot_ori)
-    elif config.type == ModelType.LINGBOT_NEWARTI:
-        from server.models.lingbot_newarti import ModelVLA as LingBotNewarti
-        return LingBotNewarti(config.lingbot_newarti)
-    elif config.type == ModelType.LINGBOT_ECOT_V2:
-        from server.models.lingbot_ecot_v2 import ModelVLA as LingBotEcotV2
-        return LingBotEcotV2(config.lingbot_ecot_v2)
     elif config.type == ModelType.LINGBOT_V2:
         from server.models.lingbot_v2 import ModelVLA as LingBotV2
         return LingBotV2(config.lingbot_v2)
@@ -91,7 +77,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description='VLA Server')
     
     # Keep only the most commonly used parameters
-    parser.add_argument('--model_type', type=str, choices=['mock', 'act', 'gr00t_n1', 'gr00t_n1_5', 'gr00t_n1_6', 'rdt', 'smolvla','go1', 'pi0', 'pi05', 'tao', 'dm05', 'wallx', 'lingbot_vla', 'lingbot_ecot', 'lingbot_ori', 'lingbot_newarti', 'lingbot_v2', 'lingbot_ecot_v2'],
+    parser.add_argument('--model_type', type=str, choices=[model.value for model in ModelType],
                        help='Model type to use for inference')
     parser.add_argument('--model_path', type=str, help='Path to the model checkpoint')
     parser.add_argument('--repo_path', type=str, help='LingBot source repository')
@@ -102,13 +88,10 @@ def parse_args():
     parser.add_argument('--use_compile', action='store_true',
                         help='LingBot V2: compile model with PyTorch (slow first inference)')
     parser.add_argument('--image_profile', choices=['original', 'crop_1016'],
-                        help='ORI/NEWARTI/V2/ECOT-V2 camera preprocessing (default: original)')
-    parser.add_argument('--image-mask-enabled', action=argparse.BooleanOptionalAction, default=None,
-                        help='ORI: override checkpoint mask on/off')
-    parser.add_argument('--image-mask-path', default=None, help='ORI: mask PNG or row-interval JSON')
-    parser.add_argument('--image-mask-camera', choices=['observation.images.cam_high_rgb',
-                        'observation.images.cam_left_wrist_rgb', 'observation.images.cam_right_wrist_rgb'],
-                        default=None, help='ORI: raw camera feature to mask')
+                        help='LingBot V2 camera preprocessing (default: original)')
+    parser.add_argument('--image-mask-enabled', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--image-mask-path', help='Binary camera mask (PNG or row interval JSON)')
+    parser.add_argument('--image-mask-camera', choices=list(CAMERAS))
     parser.add_argument('--debug', action='store_true', help='Enable debug mode, disable Live interface')
     
     return parser.parse_args()
@@ -149,47 +132,8 @@ def override_config_with_args(config, args):
             config.models.dm05.model_path = args.model_path
         elif config.models.type == ModelType.WALLX:
             config.models.wallx.model_path = args.model_path
-        elif config.models.type == ModelType.LINGBOT_VLA:
-            config.models.lingbot_vla.model_path = args.model_path
-        elif config.models.type == ModelType.LINGBOT_ECOT:
-            config.models.lingbot_ecot.model_path = args.model_path
-        elif config.models.type == ModelType.LINGBOT_ORI:
-            config.models.lingbot_ori.model_path = args.model_path
-        elif config.models.type == ModelType.LINGBOT_NEWARTI:
-            config.models.lingbot_newarti.model_path = args.model_path
-        elif config.models.type == ModelType.LINGBOT_ECOT_V2:
-            config.models.lingbot_ecot_v2.model_path = args.model_path
         elif config.models.type == ModelType.LINGBOT_V2:
             config.models.lingbot_v2.model_path = args.model_path
-
-    if config.models.type == ModelType.LINGBOT_VLA:
-        for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step'):
-            value = getattr(args, key)
-            if value is not None:
-                config.models.lingbot_vla[key] = value
-        # The policy keeps mutable inference state; serialize calls to this one instance.
-        config.max_infer_workers = 1
-
-    if config.models.type == ModelType.LINGBOT_ECOT:
-        for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step'):
-            value = getattr(args, key)
-            if value is not None:
-                config.models.lingbot_ecot[key] = value
-        config.max_infer_workers = 1
-
-    if config.models.type == ModelType.LINGBOT_ORI:
-        for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step'):
-            value = getattr(args, key)
-            if value is not None:
-                config.models.lingbot_ori[key] = value
-        config.max_infer_workers = 1
-
-    if config.models.type == ModelType.LINGBOT_NEWARTI:
-        for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step'):
-            value = getattr(args, key)
-            if value is not None:
-                config.models.lingbot_newarti[key] = value
-        config.max_infer_workers = 1
 
     if config.models.type == ModelType.LINGBOT_V2:
         for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step'):
@@ -198,34 +142,20 @@ def override_config_with_args(config, args):
                 config.models.lingbot_v2[key] = value
         config.max_infer_workers = 1
 
-    if config.models.type == ModelType.LINGBOT_ECOT_V2:
-        for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step'):
-            value = getattr(args, key)
-            if value is not None:
-                config.models.lingbot_ecot_v2[key] = value
-        config.max_infer_workers = 1
-
     if args.use_compile:
         if config.models.type != ModelType.LINGBOT_V2:
             raise ValueError('--use_compile is supported only for lingbot_v2')
         config.models.lingbot_v2.use_compile = True
 
-    for key in ('image_mask_enabled', 'image_mask_path', 'image_mask_camera'):
-        value = getattr(args, key, None)
-        if value is not None:
-            if config.models.type != ModelType.LINGBOT_ORI:
-                raise ValueError('Image mask options are supported only for lingbot_ori')
-            config.models.lingbot_ori[key] = value
+    if args.image_profile is not None:
+        if config.models.type != ModelType.LINGBOT_V2:
+            raise ValueError('--image_profile is supported only for lingbot_v2')
+        config.models.lingbot_v2.image_profile = args.image_profile
 
-    image_profile = getattr(args, 'image_profile', None)
-    if image_profile is not None:
-        targets = {ModelType.LINGBOT_ORI: 'lingbot_ori',
-                   ModelType.LINGBOT_NEWARTI: 'lingbot_newarti',
-                   ModelType.LINGBOT_V2: 'lingbot_v2',
-                   ModelType.LINGBOT_ECOT_V2: 'lingbot_ecot_v2'}
-        if config.models.type not in targets:
-            raise ValueError('--image_profile is supported only for lingbot_ori, lingbot_newarti, lingbot_v2 and lingbot_ecot_v2')
-        config.models[targets[config.models.type]]['image_profile'] = image_profile
+    for key in ('image_mask_enabled', 'image_mask_path', 'image_mask_camera'):
+        value = getattr(args, key)
+        if value is not None:
+            config[key] = value
 
     return config
 

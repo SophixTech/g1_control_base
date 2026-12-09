@@ -1,6 +1,6 @@
 # LingBot V2 在 G1 上部署
 
-Open-RAIL 新增独立模型类型 `lingbot_v2`，对应相邻目录 `ORI-lingbot-vlaV2` 的 Qwen3-VL 版本。旧 LingBot、ECOT、ORI、NEWARTI 的模型入口保持原样。模型交替使用，切换时停止旧服务并启动新服务；ZMQ 继续使用 5566。
+Open-RAIL 新增独立模型类型 `lingbot_v2`，对应相邻目录 `ORI-lingbot-vlaV2` 的 Qwen3-VL 版本。推理服务使用 ZMQ 端口 5566。
 
 ## CrossbeltFeed 本地目录
 
@@ -89,7 +89,13 @@ V2 配置是独立副本，之后编辑 V1 不会自动影响 V2。除独立的�
 新增离线测试覆盖模型配置隔离、连续观测返回新块、时间戳保留、输出形状、原生 `chunk_ret` 行为，以及 CPU 上的原生 55→16 维动作逆变换。后者用不同的手臂/夹爪值验证夹爪槽位，并验证手臂仅叠加一次当前状态。
 
 ```bash
-../ORI-lingbot-vlaV2/.venv/bin/python -m pytest -q tests/test_lingbot_v2_adapter.py
+../ORI-lingbot-vlaV2/.venv/bin/python -m pytest -q tmp/test_lingbot_v2_adapter.py
 ```
 
-已加载真实 V2 checkpoint，并用真实三路相机及关节观测运行只读 GPU 推理；尚未下发动作或验证闭环控制。编译路径已在固定真实观测上验证，尚未测持续变化的真实观测。V2 适配测试 7/7 通过。本次已有回归测试中的 `test_lingbot_newarti_adapter.py::test_training_prompts_match` 失败：现有 NEWARTI 指令配置已改成多条，与该测试要求的一条训练指令不符；未改动此配置。
+已加载真实 V2 checkpoint，并用真实三路相机及关节观测运行只读 GPU 推理；尚未下发动作或验证闭环控制。编译路径已在固定真实观测上验证，尚未测持续变化的真实观测。V2 适配测试 7/7 通过。
+
+## 相机输入遮罩
+
+在推理服务启动命令后追加 `--image-mask-enabled --image-mask-path /绝对路径/mask.png` 即可为头部相机启用遮罩。白色保留，黑色置零。`--image-mask-camera` 可选择头部或任一腕部的原始相机字段。服务端在解码后、裁剪和模型预处理前应用遮罩。网页的“头部 Mask 预览”开关单独控制显示。
+
+V2 默认继承训练 YAML 中的 `data.image_mask_enabled`、`image_mask_path` 和 `image_mask_camera`；未配置时关闭。`--no-image-mask-enabled` 强制关闭。训练配置中的相对路径以 V2 源码目录为基准，命令行建议使用绝对路径。遮罩尺寸应与目标画面匹配；1280×800 头部图像可缩放后使用 768×480 遮罩。也支持含 `height`、`width`、`rows` 的 JSON，每行列出保留像素的左闭右开区间。

@@ -17,7 +17,7 @@
 
 ## YAML
 
-配置位于当前客户端文件的 `vision.conveyor_gate`，例如 `conf/lingbot_ori_package.yaml`：
+配置位于当前客户端文件的 `vision.conveyor_gate`，例如 `conf/lingbot_v2_package.yaml`：
 
 ```yaml
 vision:
@@ -48,7 +48,7 @@ ROI 坐标为整数。检测使用原始 BGR 图像上的 HSV 红色范围及最
 实现包括离线 ROI 检测、延迟/稳定时间状态机、人工停止优先、暂停前在途推理结果清理、新动作等待、禁用模式原路径、前端接口及已有 ORI/夹爪回归测试。未连接机器人测试自动运动，5 个真实 ROI 尚待现场标定。
 
 ```bash
-../lingbot-vla/.venv/bin/python -m pytest -q tests/test_conveyor_gate.py
+.venv/bin/python -m pytest -q tmp/test_conveyor_gate.py
 ```
 
 传送台归位仍由固定 ROI 的红点可见性判断，需要现场确认移动途中不会误满足条件。初始参数只是配置起点，n 和面积阈值以现场画面调整。

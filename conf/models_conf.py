@@ -17,12 +17,7 @@ class ModelType(str, Enum):
     TAO = 'tao'
     DM05 = 'dm05'
     WALLX = 'wallx'
-    LINGBOT_VLA = 'lingbot_vla'
-    LINGBOT_ECOT = 'lingbot_ecot'
-    LINGBOT_ORI = 'lingbot_ori'
-    LINGBOT_NEWARTI = 'lingbot_newarti'
     LINGBOT_V2 = 'lingbot_v2'
-    LINGBOT_ECOT_V2 = 'lingbot_ecot_v2'
 
 def get_mock_config():
     """Generate configuration for MOCK model.
@@ -154,55 +149,6 @@ def get_wallx_config():
     return config
 
 
-def get_lingbot_vla_config():
-    """LingBot package_a2d policy; select a matching checkpoint, stats and horizon."""
-    config = ConfigDict()
-    config.repo_path = str(Path(__file__).resolve().parents[2] / 'lingbot-vla')
-    config.model_path = ''  # Explicit hf_ckpt directory; never choose the latest automatically.
-    config.norm_path = ''  # Normalization statistics from this checkpoint's training data.
-    config.chunk_size = None  # Required: 25 or 50, matching train.chunk_size.
-    config.num_denoising_step = 10
-    return config
-
-
-def get_lingbot_ecot_config():
-    """Independent ECOT deployment; never inherit the legacy LingBot config."""
-    config = ConfigDict()
-    config.repo_path = str(Path(__file__).resolve().parents[2] / 'worktrees' / 'branch-ecot')
-    config.model_path = ''
-    config.norm_path = ''
-    config.chunk_size = 50
-    config.num_denoising_step = 10
-    return config
-
-
-def get_lingbot_ori_config():
-    """Independent ORI deployment; never inherit the legacy LingBot config."""
-    config = ConfigDict()
-    config.repo_path = str(Path(__file__).resolve().parents[2] / 'ORI-lingbot-vla')
-    config.model_path = ''
-    config.norm_path = ''
-    config.chunk_size = 50
-    config.num_denoising_step = 10
-    config.image_profile = 'original'
-    config.image_mask_enabled = None  # Inherit checkpoint unless explicitly overridden.
-    config.image_mask_path = None
-    config.image_mask_camera = None
-    return config
-
-
-def get_lingbot_newarti_config():
-    """Independent NEWARTI deployment; never inherit the legacy LingBot config."""
-    config = ConfigDict()
-    config.repo_path = str(Path(__file__).resolve().parents[2] / 'ORI-lingbo-vla-newarti')
-    config.model_path = ''
-    config.norm_path = ''
-    config.chunk_size = 50
-    config.num_denoising_step = 10
-    config.image_profile = 'original'
-    return config
-
-
 def get_lingbot_v2_config():
     """Independent Qwen3-VL V2 deployment configuration."""
     config = ConfigDict()
@@ -214,18 +160,6 @@ def get_lingbot_v2_config():
     config.use_compile = False
     config.image_profile = 'original'
     return config
-
-def get_lingbot_ecot_v2_config():
-    """Independent Qwen2.5 ECOT label K/V deployment configuration."""
-    config = ConfigDict()
-    config.repo_path = str(Path(__file__).resolve().parents[2] / 'worktrees' / 'branch-ecot-v2')
-    config.model_path = ''
-    config.norm_path = ''
-    config.chunk_size = 50
-    config.num_denoising_step = 10
-    config.image_profile = 'original'
-    return config
-
 
 def get_models_config():
     """Generate configuration for all available VLA models.
@@ -254,10 +188,5 @@ def get_models_config():
     config.tao = get_tao_config()
     config.dm05 = get_dm05_config()
     config.wallx = get_wallx_config()
-    config.lingbot_vla = get_lingbot_vla_config()
-    config.lingbot_ecot = get_lingbot_ecot_config()
-    config.lingbot_ori = get_lingbot_ori_config()
-    config.lingbot_newarti = get_lingbot_newarti_config()
     config.lingbot_v2 = get_lingbot_v2_config()
-    config.lingbot_ecot_v2 = get_lingbot_ecot_v2_config()
     return config

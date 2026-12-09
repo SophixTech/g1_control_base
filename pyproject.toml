@@ -73,3 +73,7 @@ client = ["**/*.json", "**/*.yaml", "**/*.yml", "**/*.md", "**/*.txt"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tmp"]
+cache_dir = "tmp/.pytest_cache"
