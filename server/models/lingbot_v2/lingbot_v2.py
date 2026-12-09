@@ -4,11 +4,51 @@ import copy
 import importlib
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import yaml
 
 from server.models.lingbot_image_profile import ImageProfile
+
+
+# G1 raw layout: left arm, right arm, left gripper, right gripper.
+G1_MAPPING = {
+    'states': [
+        {'observation.state.arm.position': {'origin_keys': [
+            {'observation.state': {'start': 0, 'end': 7}},
+            {'observation.state': {'start': 7, 'end': 14}},
+        ]}},
+        {'observation.state.effector.position': {'origin_keys': [
+            {'observation.state': {'start': 14, 'end': 15}},
+            {'observation.state': {'start': 15, 'end': 16}},
+        ]}},
+    ],
+    'actions': [
+        {'action.arm.position': {
+            'origin_keys': [
+                {'action': {'start': 0, 'end': 7}},
+                {'action': {'start': 7, 'end': 14}},
+            ],
+            # Each predicted arm delta is relative to the same observed pose.
+            'subtract_state': True,
+            'relative_type': None,
+        }},
+        {'action.effector.position': {
+            'origin_keys': [
+                {'action': {'start': 14, 'end': 15}},
+                {'action': {'start': 15, 'end': 16}},
+            ],
+            'subtract_state': False,
+        }},
+    ],
+    'images': [
+        {'observation.images.camera_top': {'origin_keys': 'observation.images.cam_high_rgb'}},
+        {'observation.images.camera_wrist_left': {'origin_keys': 'observation.images.cam_left_wrist_rgb'}},
+        {'observation.images.camera_wrist_right': {'origin_keys': 'observation.images.cam_right_wrist_rgb'}},
+    ],
+    'norm_stats': None,
+}
 
 
 class ModelVLA:
@@ -60,7 +100,6 @@ class ModelVLA:
             raise FileNotFoundError(norm)
         if config['num_denoising_step'] <= 0:
             raise ValueError('num_denoising_step must be positive')
-        robot_file = Path(__file__).with_name('package_a2d.yaml')
         self._check_import_origins(repo)
         sys.path.insert(0, str(repo))
         module = importlib.import_module(self.MODULE)
@@ -73,17 +112,21 @@ class ModelVLA:
                 self.global_step = 0
                 self.last_action_chunk = None
                 self.last_normalized_action_chunk = None
-                self.robot_config = yaml.safe_load(robot_file.read_text())
+                self.robot_config = copy.deepcopy(G1_MAPPING)
                 data_config = copy.copy(self.data_config)
                 # YAML may contain mappings; native FeatureTransform parses strings.
                 for name in ('joints', 'norm_type'):
                     values = getattr(data_config, name, None)
                     if values is not None:
                         setattr(data_config, name, [repr(v) if isinstance(v, dict) else v for v in values])
-                self.vla.feature_transform = module.FeatureTransform(
-                    str(robot_file), data_config, self.config, self.processor,
-                    chunk_size=self.config.chunk_size, norm_stats_path=self.robot_norm_path,
-                )
+                # The native constructor reads the mapping synchronously from a path.
+                with NamedTemporaryFile(mode='w', suffix='.yaml', encoding='utf-8') as mapping:
+                    yaml.safe_dump(self.robot_config, mapping, sort_keys=False)
+                    mapping.flush()
+                    self.vla.feature_transform = module.FeatureTransform(
+                        mapping.name, data_config, self.config, self.processor,
+                        chunk_size=self.config.chunk_size, norm_stats_path=self.robot_norm_path,
+                    )
                 self.action_key = self.vla.feature_transform.org_features['actions']
 
         self.policy = V2Policy(

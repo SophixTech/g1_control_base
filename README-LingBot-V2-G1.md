@@ -77,7 +77,7 @@ V2 配置是独立副本，之后编辑 V1 不会自动影响 V2。除独立的�
 
 1. 使用原生 `deploy.lingbot_vla_v2_policy.LingbotVLAv2Server`。通过 `chunk_ret=True`，每次观测都重新推理并返回完整动作块；避免原生逐点缓存模式反复返回旧块中的单点。
 2. 三路 RGB 和当前状态传给 V2 原生图像处理、FeatureTransform 和模型。只提供当前观测；不需要客户端提供未来帧。`num_denoising_step` 设置原生模型的 `config.num_steps`。
-3. 机器人映射位于 `server/models/lingbot_v2/package_a2d.yaml`，不依赖旧模型仓库的机器人配置。原始 16 维顺序是左臂 7、右臂 7、左夹爪、右夹爪。
+3. 机器人映射由 `server/models/lingbot_v2/lingbot_v2.py` 中的 `G1_MAPPING` 定义。初始化时适配器通过临时文件将映射传给原生 FeatureTransform。原始 16 维顺序是左臂 7、右臂 7、左夹爪、右夹爪。
 4. 按官方默认 55 维布局，夹爪位于内部 `[28:30)`，不能直接截取前 16 维。使用原生 `FeatureTransform.unapply` 去除补零、反归一化、恢复原始 16 维；手臂恢复绝对角度，夹爪保持绝对值。适配器不会再次叠加当前关节角度。
 5. V2 原生映射默认 `relative_type=quaternion_local`，适用于末端位姿。这里显式设置手臂 `relative_type: null`，使用关节角度的加减，避免把关节角当成四元数处理。训练侧 package_a2d 映射也应使用相同设置。
 6. 统计文件必须与 V2 训练一致。原生转换支持其训练配置指定的归一化方式；不自动复用旧模型的统计或夹爪映射。
