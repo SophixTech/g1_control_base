@@ -8,6 +8,7 @@ from ml_collections import ConfigDict
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from .zmq_server import ZMQServer
+from server.utils.image_mask import CameraMask
 
 class VLAServer:
     """VLA (Vision-Language-Action) Server for handling inference requests
@@ -30,6 +31,14 @@ class VLAServer:
         self.config = config
         self.zmq_server = zmq_server
         self.model = model
+        mask_settings = dict(getattr(model, 'image_mask_defaults', {}))
+        for key in ('image_mask_enabled', 'image_mask_path', 'image_mask_camera'):
+            if config.get(key) is not None:
+                mask_settings[key] = config[key]
+        self.image_mask = None
+        if mask_settings.get('image_mask_enabled'):
+            self.image_mask = CameraMask(mask_settings.get('image_mask_path'),
+                                         mask_settings.get('image_mask_camera') or 'observation.images.cam_high_rgb')
         self.zmq_server.set_heartbeat_info(model_type=str(config.models.type), model_path=model.cfg['model_path'], lang_cmd='No language command received.')
 
         self.running = False
@@ -119,13 +128,16 @@ class VLAServer:
         if encoded_img.dtype != np.uint8 or not encoded_img.flags.c_contiguous:
             encoded_img = np.ascontiguousarray(encoded_img, dtype=np.uint8)
         decoded_img = cv2.imdecode(encoded_img, cv2.IMREAD_ANYDEPTH if 'depth.' in key else cv2.IMREAD_COLOR)
+        decoded_img = decoded_img[:, :, ::-1]  # OpenCV BGR to model RGB
+        if self.image_mask is not None:
+            decoded_img = self.image_mask.apply(key, decoded_img)
         if self.config.get('image_pad_and_resize', False):
             decoded_img = self._pad_and_resize(
                 decoded_img,
                 target_height=self.config.get('image_target_height', 640),
                 target_width=self.config.get('image_target_width', 640),
             )
-        return key, decoded_img[:, :, ::-1] # RGB to BGR
+        return key, decoded_img
     
     def _process_image(self, frame):
         # futures = [self.image_decode_executor.submit(self._image_decode_thread_func, key, value) for key, value in frame if 'cam.' in key]
