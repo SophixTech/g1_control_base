@@ -157,12 +157,7 @@ a2d_description
 install
 log
 conf/*.yaml
-!conf/lingbot_package.yaml
-!conf/lingbot_ecot_package.yaml
-!conf/lingbot_ori_package.yaml
-!conf/lingbot_newarti_package.yaml
 !conf/lingbot_v2_package.yaml
-!conf/lingbot_ecot_v2_package.yaml
 !config/default_conf.yaml
 *.svg
 
@@ -183,3 +178,6 @@ doc/site-code-reading.md
 # `data/` above also matches the website's source module directory — keep it tracked.
 !site/src/data/
 !site/src/data/**
+
+# Local tests and their outputs
+/tmp/

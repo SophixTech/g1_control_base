@@ -86,7 +86,7 @@ SDK 的 RobotDds 与 CosineCamera 直接通过网线通信；forwarder 提供 RO
 
 ## 兼容与恢复边界
 
-旧 `scripts/g1_*.sh`、`scripts/ros_env_wrapper.sh`、`scripts/setup_g1_env.sh` 保留为转发入口。根目录 `vendor_packages` 是指向本目录的兼容链接，实际文件只有一份。`scripts/run_a2d_sdk.zsh` 也转向维护中的模式脚本，无参数时只检查。
+从仓库根目录直接调用 `hardware/g1/` 下的硬件脚本。模式预检使用 `hardware/g1/g1_enter_copilot.sh`，加载环境使用 `source hardware/g1/g1_pc_gdk_env.sh`。
 
 本机恢复的是已验证可运行的通信组件，不是完整厂商安装包；从 Git 克隆不会自动获得动态库、私钥或 `.venv`。重建环境仍需匹配架构的厂商 wheel。移动整个仓库后需重新运行 `g1_restore_runtime_layout.sh`，以更新 SDK 的启动适配器路径。
 

@@ -37,6 +37,15 @@ class InterChunkFuser:
         # process first inference
         if joint_indices is None:
             joint_indices = list(range(next_action_chunk.shape[0]))
+        if mode == 'bezier':
+            if step_indices is not None:
+                steps = set(step_indices)
+                joint_indices = [j for j in joint_indices if j not in steps]
+            return self._bezier_transition(
+                next_action_chunk, next_vel_chunk, next_acc_chunk, next_timestamps,
+                target_chunk_index, currt_action, currt_vel, joint_indices,
+                self._cfg_value(mode_cfg, 'duration_ms', 200.0),
+            )
         if currt_action is None and currt_vel is None and currt_acc is None:
             # print(f"DEBUG: NONE")
             next_vel_chunk = np.zeros_like(next_action_chunk)
@@ -112,6 +121,54 @@ class InterChunkFuser:
         acc_chunk_smoothed[joint_indices, target_chunk_index:] = acc_future 
 
         return action_chunk_smoothed, vel_chunk_smoothed, acc_chunk_smoothed, target_chunk_index
+
+    @staticmethod
+    def _bezier_transition(actions, velocities, accelerations, timestamps, start,
+                           current_pos, current_vel, joints, duration_ms):
+        """Join the current plan to a future sample using endpoint velocities.
+
+        The control loop increments the index before reading, so start is the
+        current pose and start + 1 is the first command sent after the switch.
+        """
+        if not np.isfinite(duration_ms) or duration_ms <= 0:
+            raise ValueError("bezier.duration_ms must be finite and positive")
+        if current_pos is None and current_vel is None:
+            return actions, velocities, accelerations, start
+        if current_pos is None or current_vel is None:
+            raise ValueError("Bezier transition requires both position and velocity")
+        if len(timestamps) < 2:
+            raise ValueError("Bezier transition requires at least two timestamps")
+        dt = timestamps[1] - timestamps[0]
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError("Bezier transition requires a positive control period")
+        count = round(duration_ms / 1000.0 / dt)
+        end = start + count
+        # A shorter bridge can cause a large velocity spike. Reject the chunk
+        # via the existing inference error handler instead of compressing it.
+        if count < 2 or start < 0 or end >= len(timestamps):
+            raise ValueError("Bezier window must span at least two intervals and fit the remaining chunk")
+
+        duration = count * dt
+        u = np.arange(count + 1, dtype=float)[None, :] / count
+        p0 = current_pos[joints, None]
+        p1 = p0 + current_vel[joints, None] * duration / 3
+        p3 = actions[joints, end, None]
+        p2 = p3 - velocities[joints, end, None] * duration / 3
+        segment = (1-u)**3 * p0 + 3*(1-u)**2*u * p1 + 3*(1-u)*u**2 * p2 + u**3 * p3
+
+        out = actions.astype(float, copy=True)
+        out[joints, start:end+1] = segment
+        vel = velocities.astype(float, copy=True)
+        acc = accelerations.astype(float, copy=True)
+        # Match open-loop replay: central differences over the published plan.
+        # Do not include the discarded prefix when differentiating the join.
+        future = out[joints, start:]
+        v = np.gradient(future, dt, axis=1)
+        v[:, 0] = current_vel[joints]
+        vel[joints, start:] = v
+        acc[joints, start:] = np.gradient(v, dt, axis=1)
+        return out, vel, acc, start
+
     # @staticmethod
     # @njit(fastmath=True, cache=True)
     # def _smooth_velocity_transition_numba_cp(joint_seq, init_pos, init_vel, init_acc, dt=0.005, max_vel=2.0, max_acc=5.0, kp=5.0, kd=2.0):

@@ -33,8 +33,6 @@ def get_client_config():
     config.visualize = get_visualize_config()
     config.record = get_record_data_config()  # Data recording configuration
     config.vision = get_vision_config()
-    from client.core.conveyor_gate import DEFAULTS
-    config.vision.conveyor_gate = ConfigDict(DEFAULTS)
     config.language = get_language_config()
     return config
 
@@ -79,7 +77,7 @@ def get_intra_chunk_config() -> ConfigDict:
     config.max_head_fitting_workers = 2
     config.fitting_num_samples = 64
     config.fitting_deg = 4  # Polynomial fitting degree
-    config.intra_chunk_mode = 'fitting'  # intra-chunk processing mode, choices = ('raw', 'interpolation', 'fitting')
+    config.intra_chunk_mode = 'fitting'  # intra-chunk processing mode, choices = ('raw', 'interpolation', 'pchip', 'fitting')
     config.joint_dim = 14  # Degrees of freedom for dual arms
     config.gripper_dim = 2  # Degrees of freedom for dual grippers
     config.head_dim = 2  # Degrees of freedom for head
@@ -87,10 +85,11 @@ def get_intra_chunk_config() -> ConfigDict:
 
 def get_inter_chunk_config() -> ConfigDict:
     config = ConfigDict()
-    config.inter_chunk_mode = 'min_jerk'  # choices = ('search_action', 'smooth_velocity', 'min_jerk', 'sync')
+    config.inter_chunk_mode = 'min_jerk'  # choices = ('search_action', 'smooth_velocity', 'min_jerk', 'bezier', 'sync')
     config.search_action = get_search_action_config()
     config.smooth_velocity = get_smooth_velocity_config()
     config.min_jerk = get_min_jerk_config()
+    config.bezier = ConfigDict({'duration_ms': 200.0})
     config.sync = get_sync_inter_chunk_config()
     return config
 

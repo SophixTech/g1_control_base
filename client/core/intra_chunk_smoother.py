@@ -1,6 +1,6 @@
 import logging
 import numpy as np
-from scipy.interpolate import CubicSpline, interp1d
+from scipy.interpolate import CubicSpline, PchipInterpolator, interp1d
 from ml_collections import ConfigDict
 from concurrent.futures import ThreadPoolExecutor
 from client.utils.util import run_time_decorator, parse_action_layout
@@ -68,7 +68,7 @@ class IntraChunkSmoother():
                 time_step=time_step
             ) 
             task_progress_fitted = task_progress  # directly use the original task progress without interpolation
-        elif self.config.intra_chunk_mode == 'interpolation':
+        elif self.config.intra_chunk_mode in ('interpolation', 'pchip'):
             action_chunk_fitted, vel_chunk_fitted, acc_chunk_fitted, timestamps_fitted = self._traj_interpolation(
                 timestamps=timestamps,
                 action_chunk=action_chunk,
@@ -439,42 +439,26 @@ class IntraChunkSmoother():
     
     @run_time_decorator
     def _traj_interpolation(self, timestamps, action_chunk, start_time, end_time, time_step, step_indices):
-        """Interpolate trajectories for both joints and grippers using CubicSpline.
-        
-        Args:
-            timestamps (np.array): Timestamps for the action chunk.
-            action_chunk (np.array): Action data to be interpolated.
-            start_time (float): Start time for the interpolated trajectory.
-            end_time (float): End time for the interpolated trajectory.
-        """
-        # Use CubicSpline interpolation for sparse raw chunks
-        # action_chunk = np.asarray(action_chunk)
-        # timestamps = np.asarray(timestamps)
-        
-        # Create dense timestamps for interpolation
-        timestamps_fitted = np.arange(start_time, end_time, time_step)
-        
-        # Interpolate each joint dimension using CubicSpline
-        n_joints = action_chunk.shape[0]
-        traj_fitted = np.zeros((n_joints, len(timestamps_fitted)))
-        vel_fitted = np.zeros((n_joints, len(timestamps_fitted)))
-        acc_fitted = np.zeros((n_joints, len(timestamps_fitted)))
-        
-        step_index_set = set(step_indices)
-        for j in range(n_joints):
-            # Gripper and head dimensions use zero-order hold interpolation (step-like)
-            if j in step_index_set:
-                interp_1d = interp1d(timestamps, action_chunk[j], kind='previous', bounds_error=False, fill_value='extrapolate')
-                traj_fitted[j] = interp_1d(timestamps_fitted)
-                vel_fitted[j] = np.zeros(len(timestamps_fitted))
-                acc_fitted[j] = np.zeros(len(timestamps_fitted))
-                continue
-            cubic_spline = CubicSpline(timestamps, action_chunk[j])
-            traj_fitted[j] = cubic_spline(timestamps_fitted)
-            vel_fitted[j] = cubic_spline(timestamps_fitted, 1)  # 1st derivative
-            acc_fitted[j] = cubic_spline(timestamps_fitted, 2)  # 2nd derivative
-        return traj_fitted, vel_fitted, acc_fitted, timestamps_fitted
-    
+        """Interpolate continuous joints together and hold each discrete command."""
+        grid = np.arange(start_time, end_time, time_step)
+        values = np.asarray(action_chunk)
+        positions = np.empty((values.shape[0], len(grid)), dtype=float)
+        velocities = np.zeros_like(positions)
+        accelerations = np.zeros_like(positions)
+        steps = list(step_indices) if step_indices is not None else []
+        continuous = np.ones(values.shape[0], dtype=bool)
+        continuous[steps] = False
+        if continuous.any():
+            interpolator = PchipInterpolator if self.config.intra_chunk_mode == 'pchip' else CubicSpline
+            curve = interpolator(timestamps, values[continuous], axis=1)
+            positions[continuous] = curve(grid)
+            velocities[continuous] = curve(grid, 1)
+            accelerations[continuous] = curve(grid, 2)
+        if steps:
+            indices = np.searchsorted(timestamps, grid, side='right') - 1
+            positions[steps] = values[steps][:, indices]
+        return positions, velocities, accelerations, grid
+
     def _task_progress_interpolation(self, timestamps, task_progress, start_time, end_time, time_step):
         """Interpolate task progress using linear interpolation.
         

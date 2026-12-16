@@ -1,4 +1,4 @@
-"""Optional camera preprocessing shared by the ORI and NEWARTI adapters."""
+"""Optional camera preprocessing shared by the LingBot V2 adapter and client preview."""
 
 import logging
 
