@@ -21,8 +21,8 @@ const BASIC_SUBGROUPS = {
 
 // Select options for specific keys
 const CONFIG_SELECT_OPTIONS = {
-  inter_chunk_mode: ['search_action', 'smooth_velocity', 'min_jerk'],
-  intra_chunk_mode: ['raw', 'interpolation', 'fitting'],
+  inter_chunk_mode: ['search_action', 'smooth_velocity', 'min_jerk', 'bezier'],
+  intra_chunk_mode: ['raw', 'interpolation', 'pchip', 'fitting'],
   fitting_deg: [3, 4, 5, 6],
   // preprocess: ['crop_and_resize', 'pad_and_resize', 'resize', 'none'],
   method: ['resize', 'none'],

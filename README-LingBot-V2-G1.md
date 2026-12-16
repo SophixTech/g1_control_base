@@ -73,6 +73,23 @@ V2 配置是独立副本，之后编辑 V1 不会自动影响 V2。除独立的�
 
 日常启动先在 Open-RAIL 根目录确认 `ip route get 10.42.0.101` 指向实际接机器人的网卡。这个 PC 曾同时给 `eno2.10` 和 USB 网卡配置 `10.42.0.100`，误选 `eno2.10` 会导致 ARP 失败。只读检查用 `hardware/g1/g1_check_communication.sh`。编译模式在上述服务命令末尾加 `--use_compile`，保持 `--num_denoising_step 10`；首次编译会明显较慢，应在计时前完成预热。模型端测试可独立运行，无需启动 G1 客户端。
 
+## 可选的 PCHIP 插值与 Bézier 衔接
+
+客户端网页可分别选择 Intra-Chunk Mode 的 `pchip` 和 Inter-Chunk Mode 的 `bezier`。在已有部署 YAML 的相应分组内合并以下字段也可启用，保留其他配置。原有默认模式不变。
+
+```yaml
+intra_chunk:
+  intra_chunk_mode: pchip
+inter_chunk:
+  inter_chunk_mode: bezier
+  bezier:
+    duration_ms: 200.0
+```
+
+PCHIP 插值连续关节，夹爪等阶跃通道保持最近一个原始值。Bézier 以旧轨迹当前规划位置和速度为起点，连接到新轨迹延迟补偿索引之后约 200 ms 的位置和速度。按 3.75 ms 控制周期取整后为 53 个间隔（198.75 ms）。首块没有旧轨迹时直接采用块内结果。剩余轨迹不足以容纳窗口时，客户端经推理错误处理停止控制并清空缓存。
+
+该组合复现开环测试中的未限幅轨迹，不包含 `smooth_velocity` 的 PD 限速和限加速度。开环指令峰值曾达到 7.06 rad/s。请先离线核对关节约束与控制器跟踪能力。切换前记录原模式，恢复时将两个模式改回原值。
+
 ## V2 适配具体做了什么
 
 1. 使用原生 `deploy.lingbot_vla_v2_policy.LingbotVLAv2Server`。通过 `chunk_ret=True`，每次观测都重新推理并返回完整动作块；避免原生逐点缓存模式反复返回旧块中的单点。
