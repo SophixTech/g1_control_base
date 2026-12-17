@@ -65,6 +65,9 @@ class RealtimeDataManager():
         self.init_observe_timestamp = None
         self.frame_count = 0
         self.action_chunk_fitted = None
+        self.local_join = None
+        self._generation = 0
+        self._first_pending = False
         self.trace_context = None
         self.vel_chunk_fitted = None
         self.acc_chunk_fitted = None
@@ -288,7 +291,7 @@ class RealtimeDataManager():
                                 prob_progress=None,
                                 step_indices=None,
                                 gripper_offset=0,
-                                trace_context=None):
+                                trace_context=None, local_join=None):
         """Update action chunk with the new fitted action chunk.
 
         Args:
@@ -306,7 +309,12 @@ class RealtimeDataManager():
         )
         with self.action_lock:
             self.trace_context = dict(trace_context) if trace_context else None
-            self.action_chunk_index = target_chunk_index if self.action_chunk_index is not None else 0
+            self._generation += 1
+            self.local_join = local_join
+            self._first_pending = local_join is not None
+            # The local worker expects the first future reference, not an anchor.
+            self.action_chunk_index = (target_chunk_index if self._first_pending
+                                       or self.action_chunk_index is not None else 0)
             self.action_chunk_fitted = action_chunk_smoothed
             self.vel_chunk_fitted = vel_chunk_smoothed
             self.acc_chunk_fitted = acc_chunk_smoothed
@@ -359,13 +367,16 @@ class RealtimeDataManager():
                 return ((None, None, None, None), None) if with_trace else (None, None, None, None)
             if self.action_chunk_fitted.shape[1] == 0:
                 return ((None, None, None, None), None) if with_trace else (None, None, None, None)
-            if self.mode != 'control' and mode == 'control':
+            if self.local_join is None and self.mode != 'control' and mode == 'control':
                 # print(f"Switching to control mode, current action_chunk_index={self.action_chunk_index}, reset action_chunk_index to 0.")
                 self.action_chunk_index = 0
             self.mode = mode
             last_index = self.action_chunk_fitted.shape[1] - 1
             prev_index = self.action_chunk_index
-            self.action_chunk_index = min(prev_index + 1, last_index)
+            if self._first_pending:
+                self._first_pending = False
+            else:
+                self.action_chunk_index = min(prev_index + 1, last_index)
             # Notify only on the transition into the final column -- that is the
             # sole predicate wait_for_next(mode='sync') blocks on. Broadcasting
             # on every increment fired 266.7 times/s from the control timer,
@@ -391,7 +402,11 @@ class RealtimeDataManager():
             result = (action_fitted, action_raw, vel_fitted, acc_fitted)
             if with_trace:
                 context = dict(self.trace_context or {})
+                if self.local_join is not None:
+                    context['local_join'] = (self._generation, *self.local_join)
                 context.update(fitted_index=int(self.action_chunk_index),
+                               raw_index=int(action_raw_index), remaining=int(last_index-self.action_chunk_index),
+                               held_last=bool(prev_index == last_index),
                                planned_offset_s=float(self.timestamps_fitted[self.action_chunk_index]))
                 return result, context
             return result
@@ -455,6 +470,8 @@ class RealtimeDataManager():
             self.avg_intra_traj_time = 0.0
             self.avg_inter_traj_time = 0.0
             self.action_chunk_fitted = None
+            self.local_join = None
+            self._first_pending = False
             self.trace_context = None
             self.vel_chunk_fitted = None
             self.acc_chunk_fitted = None

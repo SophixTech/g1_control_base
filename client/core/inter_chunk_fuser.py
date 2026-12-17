@@ -1,8 +1,18 @@
 import logging
 import numpy as np
-# from numba import njit
+from numba import njit
+from client.core.g1_limits import PLAN_LOW, PLAN_HIGH
 from ml_collections import ConfigDict
 from client.utils.util import run_time_decorator
+
+
+@njit(cache=True, inline="always")
+def _braking_speed(distance, dt, decel):
+    # With n steps of braking, travel = dt*(n*v - a*dt*n*(n-1)/2).
+    if distance <= 0:
+        return 0.0
+    n = max(1., np.ceil((np.sqrt(1 + 8*distance/(decel*dt*dt)) - 1) / 2))
+    return distance / (n * dt) + decel * dt * (n - 1) / 2
 
 
 class InterChunkFuser:
@@ -11,6 +21,10 @@ class InterChunkFuser:
     def __init__(self, config: ConfigDict):
         self.logger = logging.getLogger(__name__)
         self.config = config
+        # Modes can change at runtime. Compile before the control thread starts.
+        dummy = np.zeros((1, 3), dtype=np.float64)
+        self._smooth_kernel(dummy, dummy[:, 0].copy(), dummy[:, 0].copy(),
+                            0.00375, 3.0, 10.0, 10.0, 4.0, 2.5, 0.3, dummy)
 
     def _mode_config(self, mode):
         cfg = getattr(self.config, mode, None)
@@ -29,7 +43,10 @@ class InterChunkFuser:
             currt_vel=None,
             currt_acc=None,
             joint_indices= None,
-            step_indices = None):
+            step_indices = None, arm_feedback=None, defer_to_worker=False):
+        if defer_to_worker:
+            # Preserve the original slope, including at the first future sample.
+            return next_action_chunk, next_vel_chunk, next_acc_chunk, target_chunk_index
         mode = self.config.inter_chunk_mode
         mode_cfg = self._mode_config(mode)
         # self.logger.info(f"mode = {mode}")
@@ -77,8 +94,9 @@ class InterChunkFuser:
                 currt_vel,
                 currt_acc,
                 joint_indices=joint_indices,
-                max_vel=self._cfg_value(mode_cfg, 'max_vel', 2.0),
-                max_acc=self._cfg_value(mode_cfg, 'max_acc', 5.0),
+                arm_feedback=arm_feedback,
+                max_vel=self._cfg_value(mode_cfg, 'max_vel', 3.0),
+                max_acc=self._cfg_value(mode_cfg, 'max_acc', 10.0),
                 kp=self._cfg_value(mode_cfg, 'k_p', 10.0),
                 kd=self._cfg_value(mode_cfg, 'k_d', 4.0),
                 kf_vel=self._cfg_value(mode_cfg, 'kf_vel', 2.5),
@@ -259,8 +277,6 @@ class InterChunkFuser:
 
     #     return pos_seq, vel_seq, acc_seq
 
-    # @staticmethod
-    # @njit(fastmath=True, cache=True)
     def _smooth_velocity_transition_numba(self,
                                     next_action_chunk,
                                     next_timestamps,
@@ -274,134 +290,73 @@ class InterChunkFuser:
                                     kp=10.0,
                                     kd=4.0,
                                     kf_vel=2.5,
-                                    kf_acc=0.3):
-        """
-        This strategy uses position error and velocity feedback to compute acceleration in real time, generating a continuous and smooth velocity sequence.
-        Note: Under the same parameter settings, this strategy is slower than 'search_action'.
+                                    kf_acc=0.3, arm_feedback=None):
+        """Keep indexing in NumPy and use one prewarmed signature for all modes."""
+        target = np.ascontiguousarray(
+            next_action_chunk[joint_indices, target_chunk_index:], dtype=np.float64)
+        pos = np.ascontiguousarray(init_pos[joint_indices], dtype=np.float64)
+        vel = np.ascontiguousarray(init_vel[joint_indices], dtype=np.float64)
+        if target.shape[1] < 2 or len(next_timestamps) < 2:
+            raise ValueError("Smooth requires at least two remaining samples")
+        dt = float(next_timestamps[1] - next_timestamps[0])
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError("Smooth requires a positive control period")
+        bounds = np.empty((0, 3), dtype=float)
+        if arm_feedback is not None:
+            feedback = np.asarray(arm_feedback, dtype=float)
+            if feedback.shape != (14,) or not np.isfinite(feedback).all():
+                raise ValueError("Invalid G1 arm feedback")
+            if max_acc <= 0 or not np.isfinite(max_acc):
+                raise ValueError("Smooth braking requires positive finite max_acc")
+            bounds = np.column_stack((PLAN_LOW, PLAN_HIGH, feedback))[list(joint_indices)]
+            target = np.clip(target, bounds[:, :1], bounds[:, 1:2])
+        out = next_action_chunk.copy()
+        out[joint_indices, target_chunk_index:] = self._smooth_kernel(
+            target, pos, vel, dt, float(max_vel), float(max_acc),
+            float(kp), float(kd), float(kf_vel), float(kf_acc), bounds)
+        return out, target_chunk_index
 
-        This function is **accelerated by Numba** using `@njit`, which compiles the
-        Python code into optimized machine code in *nopython mode*.
-        Key acceleration strategies:
-        1. `@njit`: eliminates Python interpreter overhead by compiling to native code.
-        2. Loop-based implementation (no Python objects or dynamic typing),
-            enabling efficient JIT optimization.
-        3. `fastmath=True`: allows aggressive floating-point optimizations
-            (acceptable for control / smoothing tasks with tolerance to small
-            numerical errors).
-        4. `cache=True`: caches the compiled binary to disk to avoid recompilation
-            on subsequent runs.
+    @staticmethod
+    @njit(cache=True, nogil=True)
+    def _smooth_kernel(target, init_pos, init_vel, dt, max_vel, max_acc,
+                       kp, kd, kf_vel, kf_acc, bounds):
+        """Preserve the original finite-difference order and integration limits."""
+        dof, count = target.shape
+        out = np.empty_like(target)
+        for j in range(dof):
+            ref_vel = np.zeros(count)
+            ref_acc = np.zeros(count)
+            for i in range(1, count):
+                ref_vel[i] = (target[j, i] - target[j, i-1]) / dt
+            for i in range(1, count-1):
+                ref_acc[i] = (ref_vel[i+1] - ref_vel[i-1]) / (2 * dt)
+            ref_vel[0] = ref_vel[1]
+            ref_acc[0] = ref_acc[1]
+            ref_acc[-1] = ref_acc[-2]
 
-        Note:
-        - All inputs must be NumPy arrays with fixed dtypes (e.g., float32/float64).
-        - Dynamic Python features and object operations are intentionally avoided
-            to ensure compatibility with Numba's nopython mode.
-
-        Parameters
-        ----------
-        next_action_chunk : ndarray of shape (dof, T)
-            Target joint position sequence to be tracked.
-        next_timestamps : ndarray of shape (T,)
-            Timestamps corresponding to the action chunk.
-        target_chunk_index : int
-            Index of the first timestamp in the current chunk.
-        init_pos : ndarray of shape (dof,)
-            Initial joint positions.
-        init_vel : ndarray of shape (dof,)
-            Initial joint velocities.
-        init_acc : ndarray of shape (dof,)
-            Initial joint accelerations.
-        joint_indices : list of int, optional
-            Indices of the joints to be considered. If None, all joints are considered.
-        max_vel : float, optional
-            Maximum allowed joint velocity (symmetric bound).
-        max_acc : float, optional
-            Maximum allowed joint acceleration (symmetric bound).
-        kp : float, optional
-            Proportional gain of the PD controller.
-        kd : float, optional
-            Derivative gain of the PD controller.
-        kf_vel: float, optional
-            Feedforward gain for target joint velocity, used to eliminate overall time lag of tracking trajectory.
-        kf_acc: float, optional
-            Feedforward gain for target joint acceleration, improves tracking accuracy at curve corners and acceleration/deceleration segments.
-
-        Returns
-        -------
-        pos_seq : ndarray of shape (dof, T)
-            Smoothed joint position sequence.
-        vel_seq : ndarray of shape (dof, T)
-            Corresponding joint velocity sequence.
-        acc_seq : ndarray of shape (dof, T)
-            Corresponding joint acceleration sequence.
-        """
-        init_pos = init_pos[joint_indices]
-        init_vel = init_vel[joint_indices]
-        init_acc = init_acc[joint_indices]
-        target_action_chunk = next_action_chunk[joint_indices, target_chunk_index:]
-        dt = next_timestamps[1] - next_timestamps[0]
-        dof, chunk_size = target_action_chunk.shape
-
-        ## Precompute target velocity and target acceleration (data source for derivative lead)
-        tar_vel = np.zeros_like(target_action_chunk)
-        tar_acc = np.zeros_like(target_action_chunk)
-        ## Compute derivatives via internal finite difference
-        for i in range(1, chunk_size):
-            tar_vel[:, i] = (target_action_chunk[:, i] - target_action_chunk[:, i-1]) / dt
-        for i in range(1, chunk_size-1):
-            tar_acc[:, i] = (tar_vel[:, i+1] - tar_vel[:, i-1]) / (2 * dt)
-        ## Fill boundary values for start and end points
-        tar_vel[:, 0] = tar_vel[:, 1]
-        tar_acc[:, 0] = tar_acc[:, 1]
-        tar_acc[:, -1] = tar_acc[:, -2]
-
-        pos = init_pos.copy()
-        vel = init_vel.copy()
-        acc = init_acc.copy()
-
-        pos_seq = np.zeros((dof, chunk_size))
-        vel_seq = np.zeros((dof, chunk_size))
-        acc_seq = np.zeros((dof, chunk_size))
-
-        for i in range(chunk_size):
-            target_action = target_action_chunk[:, i]
-            t_vel = tar_vel[:, i]
-            t_acc = tar_acc[:, i]
-            
-            for j in range(dof):
-                # if kf_vel == 0 and kf_acc == 0:
-                #     acc[j] = kp * (target_action[j] - pos[j]) - kd * vel[j]
-                # else:
-                #     pos_err = target_action[j] - pos[j]
-                #     ## Improved PD: Derivative lead structure + feedforward compensation
-                #     acc[j] = kp * pos_err + kd * (t_vel[j] - vel[j]) + kf_vel * t_vel[j] + kf_acc * t_acc[j]  
-
-                ## Decoupled feedforward compensation version; set both kf_vel and kf_acc to 0 will degrade to PD feedback control
-                pos_err = target_action[j] - pos[j]
-                acc[j] = kp * pos_err - kd * vel[j] + kf_vel * t_vel[j] + kf_acc * t_acc[j] 
-
-                if acc[j] > max_acc:
-                    acc[j] = max_acc
-                elif acc[j] < -max_acc:
-                    acc[j] = -max_acc
-
-                vel[j] += acc[j] * dt
-
-                if vel[j] > max_vel:
-                    vel[j] = max_vel
-                elif vel[j] < -max_vel:
-                    vel[j] = -max_vel
-
-                pos[j] += vel[j] * dt
-
-                pos_seq[j, i] = pos[j]
-                vel_seq[j, i] = vel[j]
-                acc_seq[j, i] = acc[j]
-
-        # return pos_seq, vel_seq, acc_seq
-        action_chunk_smoothed = next_action_chunk.copy()
-        action_chunk_smoothed[joint_indices, target_chunk_index:] = pos_seq
-        return action_chunk_smoothed, target_chunk_index 
-
+            pos = init_pos[j]
+            vel = init_vel[j]
+            for i in range(count):
+                acc = (kp * (target[j, i] - pos) - kd * vel
+                       + kf_vel * ref_vel[i] + kf_acc * ref_acc[i])
+                acc = min(max(acc, -max_acc), max_acc)
+                prev_vel = vel
+                vel = min(max(vel + acc * dt, -max_vel), max_vel)
+                if bounds.shape[0]:
+                    low, high, measured = bounds[j, 0], bounds[j, 1], bounds[j, 2]
+                    # Keep command continuity. When the measured arm is closer to
+                    # a stop, brake earlier without jumping to the measurement.
+                    if vel < 0:
+                        cap = _braking_speed(min(pos, measured) - low, dt, max_acc)
+                        vel = max(vel, min(-cap, prev_vel + max_acc * dt))
+                        vel = max(vel, -_braking_speed(pos - low, dt, max_acc))
+                    elif vel > 0:
+                        cap = _braking_speed(high - max(pos, measured), dt, max_acc)
+                        vel = min(vel, max(cap, prev_vel - max_acc * dt))
+                        vel = min(vel, _braking_speed(high - pos, dt, max_acc))
+                pos += vel * dt
+                out[j, i] = pos
+        return out
 
     @run_time_decorator
     def _min_jerk_chunk_transition(self,

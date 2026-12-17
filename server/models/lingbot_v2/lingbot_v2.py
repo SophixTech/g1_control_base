@@ -12,6 +12,35 @@ import yaml
 from server.models.lingbot_image_profile import ImageProfile
 
 
+def _convert_experts(state, target, count):
+    """Adapt the in-memory checkpoint before strict loading. Preserve expert order."""
+    import torch
+
+    root = 'model.qwenvl_with_expert.qwen_expert.model.layers.'
+    suffix = '.mlp.experts.'
+    prefixes = {key.split(suffix)[0] + suffix for key in state
+                if key.startswith(root) and suffix in key}
+    converted = 0
+    for prefix in sorted(prefixes):
+        packed = prefix + 'gate_proj' in state
+        if packed == (prefix + '0.gate_proj.weight' in state):
+            raise ValueError(f'Invalid or mixed MoE layout at {prefix}')
+        if packed == (target == 'fused'):
+            continue
+        for proj in ('gate_proj', 'up_proj', 'down_proj'):
+            key = prefix + proj
+            parts = [f'{prefix}{i}.{proj}.weight' for i in range(count)]
+            if packed:
+                tensor = state.pop(key)
+                if tensor.ndim != 3 or tensor.shape[0] != count:
+                    raise ValueError(f'Invalid expert shape at {key}: {tensor.shape}')
+                state.update(zip(parts, tensor.unbind(0), strict=True))
+            else:
+                state[key] = torch.stack([state.pop(k) for k in parts])
+        converted += 1
+    return converted, len(prefixes)
+
+
 # G1 raw layout: left arm, right arm, left gripper, right gripper.
 G1_MAPPING = {
     'states': [
@@ -80,8 +109,8 @@ class ModelVLA:
                 raise ValueError(f'V2 requires an explicit {key}')
         repo, checkpoint, norm = (Path(config[k]).expanduser().resolve()
                                   for k in ('repo_path', 'model_path', 'norm_path'))
-        # Native V2 reads the run YAML three levels above hf_ckpt.
-        training_path = checkpoint.parent.parent.parent / 'lingbotvla_cli.yaml'
+        # Use the same project config for validation and native model loading.
+        training_path = Path(__file__).resolve().parents[3] / 'lingbotvla_cli.yaml'
         training = yaml.safe_load(training_path.read_text())
         # Let the transport apply checkpoint camera masks before cropping or resizing.
         training_data = training.get('data') or {}
@@ -105,7 +134,34 @@ class ModelVLA:
         module = importlib.import_module(self.MODULE)
         self._check_import_origins(repo)
 
+        mode = config.get('moe_implementation', 'auto')
+        if mode not in ('auto', 'fused', 'eager'):
+            raise ValueError(f'Invalid MoE mode: {mode}')
+
         class V2Policy(module.LingbotVLAv2Server):
+            training_config_path = training_path
+
+            def merge_qwen_config(self, qwen_config):
+                super().merge_qwen_config(qwen_config)
+                # Native loader builds the action expert immediately after this merge.
+                target = 'fused' if mode == 'auto' else mode
+                self.config.moe_implementation = target
+                self.config._moe_implementation = target
+
+            def load_model_weights(self, path_to_pi_model, strict=True):
+                target = self.config._moe_implementation
+
+                def adapt(module, state, *args):
+                    converted, total = _convert_experts(state, target, self.config.token_num_experts)
+                    print(f'LingBot MoE requested={mode} effective={target} '
+                          f'converted_layers={converted}/{total}', flush=True)
+
+                hook = self.vla.register_load_state_dict_pre_hook(adapt)
+                try:
+                    return super().load_model_weights(path_to_pi_model, strict=strict)
+                finally:
+                    hook.remove()
+
             def reset(self, robo_name, path_to_pi_model=None):
                 if robo_name != 'package_a2d' or path_to_pi_model is not None:
                     raise ValueError('Start a new V2 server to change checkpoint or robot')
@@ -141,6 +197,27 @@ class ModelVLA:
         if self.policy.config.chunk_size != self.chunk_size:
             raise ValueError('Loaded V2 action horizon differs from the requested chunk_size')
 
+    def warmup_g1(self):
+        """Compile both branches before serving. No camera, SDK or command output."""
+        import torch
+        state = np.zeros(16, dtype=np.float32)
+        obs = {key: np.zeros((height,width,3),dtype=np.uint8)
+               for key,(height,width) in zip(self.CAMERA_KEYS, ((800,1280),(480,848),(480,848)))}
+        obs.update(state=state, language=['Cross-belt sorter feeding'])
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            for n in (0,5,4,0):
+                sample = dict(obs)
+                if n:
+                    sample.update(rtc_known_actions=np.tile(state,(n,1)),rtc_soft=True,
+                                  rtc_release='balanced',rtc_cycle_s=.13,rtc_frame_s=1/30)
+                result = self.infer([dict(obs=sample,loc_timestamp=0.,ref_timestamp=0)])
+                if n:
+                    np.testing.assert_array_equal(result['pred_action'][:n,:14],sample['rtc_known_actions'][:,:14])
+                    if result['ext'].get('rtc_release') != 'balanced':
+                        raise RuntimeError('RTC warm-up failed')
+        self.policy.reset('package_a2d')
+        print('G1 A + balanced RTC warm-up complete', flush=True)
+
     def infer(self, sequence):
         if len(sequence) != 1:
             raise ValueError('V2 expects one current observation')
@@ -156,11 +233,32 @@ class ModelVLA:
                        'task': language[0]}
         for source, target in self.CAMERA_KEYS.items():
             observation[target] = self.image_profile.apply(source, obs[source])
-        response = self.policy.infer(observation)
+        if 'rtc_known_actions' in obs:
+            if not hasattr(self.policy, '_prepare_rtc_input'):
+                raise RuntimeError('This policy does not support RTC conditioning')
+            prefix = np.asarray(obs['rtc_known_actions'], dtype=np.float32)
+            if (prefix.ndim != 2 or prefix.shape[1] != 16 or
+                    not 0 < len(prefix) < self.chunk_size or not np.isfinite(prefix).all()):
+                raise ValueError('Invalid RTC prefix')
+            observation['rtc_known_actions'] = prefix.copy()
+            if obs.get('rtc_soft', False):
+                from server.models.lingbot_v2.soft_join import arm_extension
+                observation['rtc_arm_only'] = True
+                observation['rtc_soft_arms'] = arm_extension(prefix, self.chunk_size)
+        import torch
+        with torch.inference_mode():
+            response = self.policy.infer(observation)
         # Native unapply maps internal joint slots back to raw 16-D absolute targets.
         # Do not slice the first 16 values from the internal 55-D action tensor.
         actions = np.array(response['action'], dtype=np.float32, copy=True)
         if actions.shape != (self.chunk_size, 16) or not np.isfinite(actions).all():
             raise ValueError(f'V2 actions must be finite with shape ({self.chunk_size}, 16)')
+        ext = {}
+        if 'rtc_soft_arms' in observation:
+            from server.models.lingbot_v2.soft_join import reversal_join
+            actions, lengths, reversals = reversal_join(actions, len(prefix), obs.get('rtc_cycle_s'),
+                                       obs.get('rtc_frame_s', 1/30), obs.get('rtc_release', 'balanced'))
+            ext.update(rtc_release=obs.get('rtc_release','balanced'), rtc_steps=lengths.tolist(),
+                       rtc_prefix=len(prefix), rtc_arm_only=True, rtc_reversals=reversals)
         return dict(type='vla_action', pred_action=actions,
-                    ref_timestamp=data['ref_timestamp'], loc_timestamp=data['loc_timestamp'], ext={})
+                    ref_timestamp=data['ref_timestamp'], loc_timestamp=data['loc_timestamp'], ext=ext)

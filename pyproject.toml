@@ -25,6 +25,7 @@ dependencies = [
   "orjson>=3.10.0",
   "ml-collections==1.1.0",
   "numpy==1.26.4",
+  "numba==0.61.0",
   "opencv-python==4.11.0.86",
   "Pillow>=10.4.0",
   "pandas==2.2.3",

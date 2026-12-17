@@ -100,7 +100,7 @@ class _RobotWorker:
 
     def __init__(self, robot_type, config, obs_queue, cmd_queue, resp_queue,
                  ready_queue, control_queue, control_error_queue, control_epoch,
-                 shm_ring_size, robot_module=None):
+                 shm_ring_size, robot_module=None, rtc_history=None):
         self._robot_type = robot_type
         self._config = config
         self._robot_module = robot_module
@@ -112,6 +112,7 @@ class _RobotWorker:
         self._control_error_queue = control_error_queue
         self._control_epoch = control_epoch
         self._shm_ring_size = shm_ring_size
+        self._rtc_history = rtc_history
 
         self._robot = None
         self._shm: Optional[SharedMemoryManager] = None
@@ -129,6 +130,8 @@ class _RobotWorker:
             self._robot = _create_robot_body(
                 self._robot_type, self._config, self._robot_module
             )
+            if self._rtc_history is not None:
+                self._robot._rtc_history = self._rtc_history
         except BaseException as exc:  # noqa: BLE001 - reported back to the parent
             logger.exception('Robot creation failed in worker subprocess')
             self._ready_queue.put(('error', exc))
@@ -275,23 +278,40 @@ class _RobotWorker:
             except queue.Empty:
                 continue
 
-            # Collapse a burst to its newest value. A stale trajectory point is
-            # less useful (and less safe) than the latest requested point.
-            while True:
+            # Pace against the actual previous arm call, never a missed deadline.
+            # Wait outside locks, then coalesce arrivals and recheck the pause epoch.
+            dequeued_ns = time.perf_counter_ns()
+            last_ns = getattr(self._robot, '_policy_arm_start_ns', 0)
+            period_ns = item[4] if len(item) > 4 else 0
+            local_motion = item[5] if len(item) > 5 else None
+            wait_ns = 0
+            while not self._control_stop.is_set():
                 try:
                     item = self._control_queue.get_nowait()
-                    next_epoch, next_action = item[:2]
-                    next_trace = item[2] if len(item) > 2 else None
                 except queue.Empty:
-                    break
-                # A delayed old-epoch item must not replace a fresh action.
-                if next_epoch >= epoch:
-                    self._trace_discard(trace_context, 'superseded')
-                    epoch, action = next_epoch, next_action
-                    trace_context = next_trace
-                    gripper_delay_s = item[3] if len(item) > 3 else 0.0
-                else:
+                    now_ns = time.perf_counter_ns()
+                    remaining = last_ns + period_ns - now_ns
+                    if not last_ns or not period_ns or remaining <= 0:
+                        break
+                    if self._control_stop.wait(remaining / 1e9):
+                        return
+                    wait_ns += time.perf_counter_ns() - now_ns
+                    # Prefer commands submitted during the wait. Never replay an
+                    # old point on an empty queue or catch up with a burst.
+                    continue
+                next_epoch, next_action = item[:2]
+                next_trace = item[2] if len(item) > 2 else None
+                if next_epoch < epoch:
                     self._trace_discard(next_trace, 'old_epoch')
+                    continue
+                dequeued_ns = time.perf_counter_ns()
+                self._trace_discard(trace_context, 'superseded')
+                epoch, action = next_epoch, next_action
+                trace_context = next_trace
+                gripper_delay_s = item[3] if len(item) > 3 else 0.0
+                period_ns = item[4] if len(item) > 4 else 0
+                local_motion = item[5] if len(item) > 5 else None
+            ready_ns = time.perf_counter_ns()
 
             if self._control_failed.is_set():
                 self._trace_discard(trace_context, 'control_failed')
@@ -306,7 +326,19 @@ class _RobotWorker:
                         if epoch != self._control_epoch.value:
                             self._trace_discard(trace_context, 'paused_or_reset')
                             continue
-                    if gripper_delay_s:
+                    if self._control_stop.is_set():
+                        return
+                    trace = getattr(self._robot, '_joint_trace', None)
+                    if getattr(trace, 'full', False) and trace_context:
+                        trace.record('worker_dispatch', **trace_context, epoch=epoch,
+                                     dequeued_ns=dequeued_ns, ready_ns=ready_ns,
+                                     period_ns=period_ns, pacing_wait_ns=wait_ns,
+                                     queue_ms=(time.perf_counter_ns()-trace_context['submit_ns'])/1e6)
+                    if local_motion is not None:
+                        self._robot.control_robot(action, trace_context=trace_context,
+                                                  gripper_delay_s=gripper_delay_s,
+                                                  local_motion=local_motion)
+                    elif gripper_delay_s:
                         self._robot.control_robot(action, trace_context=trace_context,
                                                   gripper_delay_s=gripper_delay_s)
                     elif trace_context:
@@ -365,6 +397,7 @@ class _RobotWorker:
         payload = {
             'observation': payload_obs,
             'state': np.asarray(state).copy() if state is not None else None,
+            'arm_snapshot': getattr(self._robot, 'arm_snapshot', None),
             't_send': time.perf_counter(),
         }
         self._push_observation(payload)
@@ -420,7 +453,7 @@ def _install_worker_signal_handlers() -> None:
 
 def _robot_worker_entry(robot_type, config, obs_queue, cmd_queue, resp_queue,
                         ready_queue, control_queue, control_error_queue,
-                        control_epoch, shm_ring_size, robot_module=None) -> None:
+                        control_epoch, shm_ring_size, robot_module=None, rtc_history=None) -> None:
     """Subprocess entry point (must stay importable/picklable for spawn)."""
     if robot_type == 'agibot_g1':
         os.environ.setdefault('PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION', 'python')
@@ -442,7 +475,7 @@ def _robot_worker_entry(robot_type, config, obs_queue, cmd_queue, resp_queue,
         control_error_queue=control_error_queue,
         control_epoch=control_epoch,
         shm_ring_size=shm_ring_size,
-        robot_module=robot_module,
+        robot_module=robot_module, rtc_history=rtc_history,
     ).run()
 
 
@@ -468,10 +501,15 @@ class RobotProxy:
                  startup_timeout: float = 180.0,
                  robot_module: Optional[str] = None):
         self._robot_type = _normalize_robot_type(robot_type)
+        self._policy_period_ns = 0
         self._robot_module = robot_module
         self.logger = logging.getLogger(__name__)
 
         self._ctx = mp.get_context('spawn')
+        self.rtc_history = None
+        if self._robot_type == 'agibot_g1' and os.getenv('G1_POLICY_MODE') == 'rtc':
+            from client.core.g1_rtc_live import SdkHistory
+            self.rtc_history = SdkHistory(self._ctx)
         self._obs_queue = self._ctx.Queue(maxsize=obs_queue_size)
         self._cmd_queue = self._ctx.Queue(maxsize=cmd_queue_size)
         self._resp_queue = self._ctx.Queue()
@@ -502,7 +540,7 @@ class RobotProxy:
             args=(self._robot_type, config, self._obs_queue, self._cmd_queue,
                   self._resp_queue, self._ready_queue, self._control_queue,
                   self._control_error_queue, self._control_epoch, shm_ring_size,
-                  self._robot_module),
+                  self._robot_module, self.rtc_history),
             name=f'robot-worker-{self._robot_type}',
             daemon=True,
         )
@@ -585,6 +623,7 @@ class RobotProxy:
         except queue.Empty:
             return None
 
+        self._arm_snapshot = payload.get('arm_snapshot')
         state = payload.get('state')
         if state is not None:
             self.current_state = state
@@ -636,7 +675,23 @@ class RobotProxy:
                     return value
                 raise value
 
-    def control_robot(self, action, trace_context=None, gripper_delay_s=0.0):
+    def policy_arm_feedback(self):
+        if self._robot_type != 'agibot_g1':
+            return None
+        snapshot = getattr(self, '_arm_snapshot', None)
+        if not snapshot or abs(time.time_ns() - int(snapshot[0])) > 500_000_000:
+            raise RuntimeError("Missing or stale G1 arm feedback")
+        return snapshot[1]
+
+    def set_policy_period_ms(self, period_ms):
+        """Pass the active G1 control period with each policy command."""
+        if self._robot_type == 'agibot_g1':
+            ns = round(float(period_ms) * 1_000_000)
+            if ns <= 0:
+                raise ValueError("Policy period must be positive")
+            self._policy_period_ns = ns
+
+    def control_robot(self, action, trace_context=None, gripper_delay_s=0.0, local_motion=None):
         """Queue the newest trajectory action without waiting for an RPC reply."""
         with self._control_submit_lock:
             if not self._control_enabled:
@@ -657,7 +712,7 @@ class RobotProxy:
                 epoch = self._control_epoch.value
             item = (epoch, action_snapshot,
                     dict(trace_context) if trace_context is not None else None,
-                    float(gripper_delay_s))
+                    float(gripper_delay_s), self._policy_period_ns, local_motion)
             self._control_queue.put_nowait(item)
         return None
 

@@ -1,3 +1,4 @@
+import os
 import time
 import argparse
 import threading
@@ -85,6 +86,8 @@ def parse_args():
     parser.add_argument('--chunk_size', type=int, choices=[25, 50],
                         help='LingBot action horizon; must match the checkpoint')
     parser.add_argument('--num_denoising_step', type=int, help='LingBot denoising iterations')
+    parser.add_argument('--moe_implementation', choices=['auto', 'fused', 'eager'],
+                        help='LingBot V2 expert layout (default: auto, prefer fused)')
     parser.add_argument('--use_compile', action='store_true',
                         help='LingBot V2: compile model with PyTorch (slow first inference)')
     parser.add_argument('--image_profile', choices=['original', 'crop_1016'],
@@ -136,7 +139,7 @@ def override_config_with_args(config, args):
             config.models.lingbot_v2.model_path = args.model_path
 
     if config.models.type == ModelType.LINGBOT_V2:
-        for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step'):
+        for key in ('repo_path', 'norm_path', 'chunk_size', 'num_denoising_step', 'moe_implementation'):
             value = getattr(args, key)
             if value is not None:
                 config.models.lingbot_v2[key] = value
@@ -173,6 +176,8 @@ def main():
     # Initialize server components
     zmq_server = ZMQServer(config.zmq)
     model = get_model(config.models)
+    if os.environ.get('G1_PREWARM_RTC') == '1':
+        model.warmup_g1()
     vla_server = VLAServer(config, zmq_server, model)
     
     try:

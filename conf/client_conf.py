@@ -100,11 +100,13 @@ def get_search_action_config() -> ConfigDict:
 
 def get_smooth_velocity_config() -> ConfigDict:
     config = ConfigDict()
-    # config.max_vel = 2.0
-    # config.max_acc = 5.0
+    config.window_ms = 60.0  # G1 minimum join duration, extended per joint when needed
+    config.max_vel = 3.0
+    config.max_acc = 10.0
     config.k_p = 10.0
     config.k_d = 4.0
-    config.kf_vel = 2.5
+    config.kf_vel = 4.0
+    config.g1_full_pd = True
     config.kf_acc = 0.3
     return config
 

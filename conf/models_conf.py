@@ -157,6 +157,7 @@ def get_lingbot_v2_config():
     config.norm_path = ''
     config.chunk_size = 50
     config.num_denoising_step = 10
+    config.moe_implementation = 'auto'
     config.use_compile = False
     config.image_profile = 'original'
     return config

@@ -9,7 +9,10 @@ from .sdk_robot import Robot
 from a2d_sdk.robot import CosineCamera as Camera
 from ..base_robot import RobotBase
 from client.core.joint_trace import JointTrace
+from client.core.g1_recorder import Recorder
 from client.core.gripper_delay import GripperDelay
+from client.core.g1_limits import check_arm_command
+from client.core.g1_local_smooth import LocalSmooth
 # from copy import copy
 
 
@@ -48,6 +51,7 @@ class RobotBody(RobotBase):
         self._gripper_delay = GripperDelay()
         self.gripper_count = 0
         self._policy_control_ready = False
+        self._command_source = threading.local()
         self._joint_trace = None
         self._trace_feedback_lock = threading.Lock()
         self._trace_feedback_stamp = None
@@ -71,6 +75,8 @@ class RobotBody(RobotBase):
 
     def _check_live_status(self):
         arm, arm_stamp = self.robot.arm_joint_states()
+        if getattr(self._joint_trace, 'full', False):
+            self._joint_trace.record('arm_check', device_stamp_ns=arm_stamp, position=list(arm) if arm is not None else None)
         self._check_fresh(arm_stamp, 'arm state')
         arm = np.asarray(arm, dtype=float)
         if arm.shape != (14,) or not np.isfinite(arm).all():
@@ -89,6 +95,8 @@ class RobotBody(RobotBase):
             if not bool(status.get(key, False)):
                 raise RuntimeError(f'whole_body_status {key}=false')
 
+        return arm
+
     def prepare_policy_control(self):
         """Validate fresh feedback before enabling policy commands."""
         self._policy_control_ready = False
@@ -100,17 +108,24 @@ class RobotBody(RobotBase):
             raise RuntimeError('gripper state must contain 2 finite values')
         self.gripper_count = 0
         self._gripper_delay.clear()
+        self._local_smooth = LocalSmooth()
+        if getattr(self, '_rtc_history', None) is not None:
+            self._rtc_history.clear()
         self._policy_control_ready = True
 
     def configure_joint_trace(self, directory, joint):
         if self._joint_trace is not None:
             raise RuntimeError('Joint trace is already configured for this robot session')
-        self._joint_trace = JointTrace(directory, 'robot', joint)
+        if joint == 'all':
+            self._joint_trace = Recorder(directory, 'robot')
+            self.robot.diagnostics = self._joint_trace
+        else:
+            self._joint_trace = JointTrace(directory, 'robot', joint)
         self._trace_feedback_stamp = None
 
     def _record_arm_feedback(self, arm, stamp):
         trace = self._joint_trace
-        if trace is None or trace.joint == 15:
+        if trace is None or trace.joint == 15 or getattr(trace, 'full', False):
             return
         with self._trace_feedback_lock:
             if stamp == self._trace_feedback_stamp:
@@ -124,7 +139,7 @@ class RobotBody(RobotBase):
             raise ValueError('right_gripper_quartic_enabled must be a boolean')
         self.config['right_gripper_quartic_enabled'] = enabled
 
-    def control_robot(self, action, trace_context=None, gripper_delay_s=0.0):
+    def control_robot(self, action, trace_context=None, gripper_delay_s=0.0, local_motion=None):
         """Execute absolute arms and optionally shape the right gripper command."""
         action = np.asarray(action, dtype=float)
         if action.shape != (16,) or not np.isfinite(action).all():
@@ -132,18 +147,39 @@ class RobotBody(RobotBase):
         if not self._policy_control_ready:
             raise RuntimeError('Call prepare_policy_control() before enabling G1 policy control')
         send_gripper = self.gripper_count % self.config['gripper_freq'] == 0
-        self._check_live_status()
-        self._send_arm_command(action[:14].tolist(), trace_context, source='policy')
+        feedback = self._check_live_status()
+        positions = action[:14]
+        if local_motion is not None:
+            (chunk, period, max_vel, max_acc, window, gains), slope, accel = local_motion
+            preview_ns = time.perf_counter_ns()
+            positions = self._local_smooth.preview(
+                positions, slope, feedback, preview_ns, chunk, period,
+                max_vel, max_acc, window, gains, accel)
+            if trace_context is not None:
+                trace_context = dict(trace_context, preview_ns=preview_ns)
+        else:
+            self._local_smooth.reset()
+        self._send_arm_command(positions, trace_context, source='policy',
+                               limits=(max_vel, max_acc) if local_motion is not None else None)
+        if local_motion is not None:
+            self._local_smooth.commit(positions, self._policy_arm_start_ns, period)
+            if getattr(self, '_rtc_history', None) is not None:
+                self._rtc_history.arm(self._local_smooth, feedback, (trace_context or {}).get('request_ns', 0))
         delayed = self._gripper_delay.sample(action[14:16], time.monotonic(), gripper_delay_s)
         if send_gripper and delayed is not None:
             left = float(np.clip(delayed[0], 0.0, 1.0))
             right = float(np.clip(delayed[1], 0.0, 1.0))
             if self.config.get('right_gripper_quartic_enabled', True):
                 right = right ** 4 / (right ** 4 + (1.0 - right) ** 4)
+            history = getattr(self, '_rtc_history', None)
+            if history is not None:
+                start_ns = time.perf_counter_ns()
             self._send_gripper_command([left, right], trace_context,
                                        source='policy', input_target=float(delayed[1]))
+            if history is not None:
+                history.gripper(start_ns, left, float(np.clip(delayed[1],0.,1.)))
             self.gripper_count = 0
-        elif self._joint_trace is not None and self._joint_trace.joint == 15:
+        elif self._joint_trace is not None and (self._joint_trace.joint == 15 or getattr(self._joint_trace, 'full', False)):
             self._joint_trace.record('gripper_skipped', **(trace_context or {}),
                                      input_target=float(action[15]),
                                      reason='delay_warmup' if delayed is None else 'rate_divider')
@@ -151,7 +187,7 @@ class RobotBody(RobotBase):
 
     def _send_gripper_command(self, positions, trace_context=None, source='manual', input_target=None):
         trace = self._joint_trace
-        if trace is None or trace.joint != 15:
+        if trace is None or (trace.joint != 15 and not getattr(trace, 'full', False)):
             return self.robot.move_gripper(positions)
         # The installed SDK normalizes values >1 in-place before publishing.
         positions = list(positions)
@@ -167,28 +203,58 @@ class RobotBody(RobotBase):
             raise
         else:
             trace.record('sdk_command', **(trace_context or {}), source=source,
+                         channel='gripper', positions=positions,
                          q=float(positions[1]), requested_positions=requested,
                          input_target=input_target, send_start_ns=start,
                          send_end_ns=time.perf_counter_ns())
 
-    def _send_arm_command(self, positions, trace_context=None, source='manual'):
+    def _send_arm_command(self, positions, trace_context=None, source='manual', limits=None):
+        check_arm_command(positions)
         trace = self._joint_trace
         if trace is not None and trace.joint == 15:
             trace = None
+        if limits is not None:
+            guard_ns = time.perf_counter_ns()
+            self._local_smooth.guard_send(positions, guard_ns, *limits)
+        if isinstance(positions, np.ndarray):
+            positions = positions.tolist()
         q = float(positions[trace.joint]) if trace else None
-        send_start_ns = time.perf_counter_ns() if trace else None
+        send_start_ns = time.perf_counter_ns()
+        if source == 'policy':
+            self._policy_arm_start_ns = send_start_ns
         try:
             self.robot.move_arm(positions)
         except Exception as exc:
             if trace:
-                trace.record('sdk_error', **(trace_context or {}), q=q, source=source,
+                trace.record('sdk_error', **(trace_context or {}), q=q, source=source, positions=list(positions),
                              send_start_ns=send_start_ns, send_end_ns=time.perf_counter_ns(),
                              error=f'{type(exc).__name__}: {exc}')
             raise
         else:
             if trace:
+                if limits is not None:
+                    trace_context = dict(trace_context or {}, guard_ns=guard_ns,
+                                         smooth_velocity=self._local_smooth._pending_velocity)
                 trace.record('sdk_command', **(trace_context or {}), q=q, source=source,
+                             channel='arm', positions=list(positions),
                              send_start_ns=send_start_ns, send_end_ns=time.perf_counter_ns())
+
+    def reset_robot(self, target_pose=None, mode='default'):
+        trace = self._joint_trace
+        self._command_source.value = 'reset'
+        try:
+            if trace:
+                trace.record('reset_start', mode=mode)
+            result = super().reset_robot(target_pose, mode)
+            if trace:
+                trace.record('reset_end')
+            return result
+        except Exception as exc:
+            if trace:
+                trace.record('reset_error', error=str(exc))
+            raise
+        finally:
+            self._command_source.value = 'manual'
 
     def execute_action(self, data):
         """Execute action interface without strategy.
@@ -196,10 +262,15 @@ class RobotBody(RobotBase):
         Args:
             data (dict): Dictionary containing arm and gripper commands
         """
+        source = getattr(self._command_source, 'value', 'manual')
+        if getattr(self._joint_trace, 'full', False):
+            self._joint_trace.record('direct_action', source=source,
+                                     targets={k: list(v) for k,v in data.items()
+                                              if isinstance(v, (list, tuple, np.ndarray))})
         if 'arm' in data:
-            self._send_arm_command(data['arm'])
+            self._send_arm_command(data['arm'], source=source)
         if 'gripper' in data:
-            self._send_gripper_command(data['gripper'], source='manual_or_reset')
+            self._send_gripper_command(data['gripper'], source=source)
         if 'hand_as_gripper' in data:
             self.robot.move_hand_as_gripper(data['hand_as_gripper'])
         if 'head' in data:
@@ -243,7 +314,7 @@ class RobotBody(RobotBase):
         try:
             # Latest native feedback (not image-aligned state), including while
             # policy control is paused. No extra SDK read when tracing is off.
-            if self._joint_trace is not None:
+            if self._joint_trace is not None and not getattr(self._joint_trace, 'full', False):
                 if self._joint_trace.joint == 15:
                     gripper, stamp = self.robot.gripper_states()
                     if stamp and len(gripper) == 2 and all(v is not None for v in gripper) and np.isfinite(gripper).all():
@@ -286,8 +357,12 @@ class RobotBody(RobotBase):
             state_size = 0
             state_parts = []
             gripper_start = None
+            stamps = {}
             for proprio, joint_states_nearest_fun in self._proprio_funs:
-                currt_joint_states, _ = joint_states_nearest_fun(ref_timestamp)
+                currt_joint_states, stamp = joint_states_nearest_fun(ref_timestamp)
+                stamps[proprio] = stamp
+                if proprio == 'arm':
+                    self.arm_snapshot = (stamp, np.asarray(currt_joint_states, dtype=float).copy())
                 curr_states = np.asarray(currt_joint_states, dtype=np.float32).ravel()
 
                 if proprio == 'gripper':
@@ -306,6 +381,9 @@ class RobotBody(RobotBase):
                 self.current_state[gs] -= self._gripper_vmin
                 self.current_state[gs] /= (self._gripper_vmax - self._gripper_vmin)
 
+            if getattr(self._joint_trace, 'full', False):
+                self._joint_trace.record('observation', ref_timestamp=ref_timestamp,
+                                         stamps=stamps, state=result['obs.state'].copy())
             self.current_timestamp = ref_timestamp
             return result
         except Exception as e:
@@ -318,6 +396,7 @@ class RobotBody(RobotBase):
         This method properly releases all hardware resources.
         """
         if self._joint_trace is not None:
+            self.robot.diagnostics = None
             self._joint_trace.close()
         if self._non_ref_fetch_pool is not None:
             self._non_ref_fetch_pool.shutdown(wait=True)

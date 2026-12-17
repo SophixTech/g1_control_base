@@ -4,11 +4,14 @@ import numpy as np
 import threading
 import cv2
 import queue
+import logging
 from ml_collections import ConfigDict
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from .zmq_server import ZMQServer
 from server.utils.image_mask import CameraMask
+
+_TIMING_LOG = logging.getLogger('server.inference_timing')
 
 class VLAServer:
     """VLA (Vision-Language-Action) Server for handling inference requests
@@ -59,6 +62,18 @@ class VLAServer:
         self.thread_lock = threading.Lock()
         
         self.receive_thread = threading.Thread(target=self.recvThreadFun, daemon=True)
+        self.diagnostics = None
+        if os.environ.get('G1_DIAGNOSTICS') == '1':
+            try:
+                from pathlib import Path
+                from client.core.g1_recorder import Recorder
+                root = Path(os.environ.get('G1_LOG_DIR', 'logs/g1_diagnostics'))
+                self.diagnostics = Recorder(root / f'run-{time.time_ns()}', 'server')
+                self.diagnostics.record('model_ready', model_path=model.cfg.get('model_path'),
+                                        use_compile=model.cfg.get('use_compile'),
+                                        workers=config.max_infer_workers)
+            except Exception:
+                _TIMING_LOG.exception('Server diagnostics unavailable')
 
     def run(self):
         """Start the VLA server and begin processing requests"""
@@ -156,9 +171,16 @@ class VLAServer:
             data: Input data containing observations and other information
             meta: Optional metadata dict from client request.
         """
+        timing_enabled = os.environ.get('OPEN_RAIL_INFER_TRACE', '').lower() in ('1', 'true', 'yes', 'on')
+        trace = getattr(self, 'diagnostics', None)
+        timing_enabled = timing_enabled or trace is not None
+        request_id = (meta or {}).get('request_id')
+        if trace:
+            trace.record('server_received', chunk_id=request_id)
+        request_received = time.perf_counter() if timing_enabled else None
         try:
             # Decode image data with parallel processing
-            infer_start_time = time.time()
+            infer_start_time = time.perf_counter() if timing_enabled else time.time()
             if isinstance(data, list):
                 # Process multiple data items
                 for data_item in data:
@@ -182,7 +204,7 @@ class VLAServer:
                     data['obs'][key] = img
                     # print(f"Debug: image shape after process: {data['obs'][key].shape}")
             
-            image_decode_time = time.time()
+            image_decode_time = time.perf_counter() if timing_enabled else time.time()
             # Calculate and print execution time
             elapsed_time = image_decode_time - infer_start_time
             self.obs_info['img_decode_time'] = round(elapsed_time, 4)
@@ -197,8 +219,21 @@ class VLAServer:
             # for idx, item in enumerate(model_data):
             #     for k, v in item.get('obs', {}).items():
             #         print(f"Debug: model_data[{idx}]['obs']['{k}'] dtype: {getattr(v, 'dtype', type(v))}")
-            future = self.executor.submit(self.model.infer, model_data)
-            future.add_done_callback(lambda f: self.inference_callback(f, client_id=client_id, start_time=image_decode_time, meta=meta))
+            model_submit_time = time.perf_counter() if timing_enabled else image_decode_time
+            model_start = [None]
+            def run_model():
+                if timing_enabled:
+                    model_start[0] = time.perf_counter()
+                if trace:
+                    trace.record('model_start', chunk_id=request_id, queue_ms=(model_start[0]-model_submit_time)*1000)
+                return self.model.infer(model_data)
+            future = self.executor.submit(run_model)
+            future.add_done_callback(lambda f: self.inference_callback(
+                f, client_id=client_id, start_time=image_decode_time, meta=meta,
+                request_id=request_id, request_received=request_received,
+                decode_start=infer_start_time, model_submit_time=model_submit_time,
+                model_start=model_start,
+                timing_enabled=timing_enabled))
             for key, value in model_data[0]['obs'].items():
                 if 'cam.' in key:
                     self.obs_info[key] = value.shape
@@ -209,11 +244,15 @@ class VLAServer:
                     self.zmq_server.set_heartbeat_info(lang_cmd=value)
             self.obs_info['obs_comm_delay'] = time.perf_counter() - model_data[0]['loc_timestamp']
         except Exception as e:
+            if trace:
+                trace.record('model_error', chunk_id=request_id, stage='decode_or_submit', error=str(e))
             print(f"Error processing inference queue: {e}")
             import traceback
             traceback.print_exc()
     
-    def inference_callback(self, future, client_id, start_time, meta=None):
+    def inference_callback(self, future, client_id, start_time, meta=None,
+                           request_id=None, request_received=None, decode_start=None,
+                           model_submit_time=None, model_start=None, timing_enabled=False):
         """Callback function for handling inference results
         
         Args:
@@ -221,11 +260,13 @@ class VLAServer:
             start_time: Inference start time for timing calculation
             meta: Optional metadata dict from request.
         """
+        trace = getattr(self, 'diagnostics', None)
         try:
             result = future.result()  # Get thread result
             
             # Calculate inference time and update statistics
-            inference_time = time.time() - start_time
+            model_done = time.perf_counter() if timing_enabled else None
+            inference_time = (model_done - start_time) if timing_enabled else (time.time() - start_time)
             with self.thread_lock:
                 # self.inference_times.append(inference_time)
                 self.avg_inference_time = self.avg_inference_time * 0.8 + inference_time * 0.2 if self.avg_inference_time > 0 else inference_time
@@ -237,9 +278,37 @@ class VLAServer:
                 # self.total_inference_time += inference_time
                 # Calculate rolling average from recent inference times
                 # if self.inference_times:
-            self.zmq_server.sendMessage(client_id=client_id, data=result, meta=meta)
+            if trace and timing_enabled and model_start and model_start[0] is not None:
+                meta['diagnostics'] = dict(decode_ms=(start_time-decode_start)*1000,
+                                           queue_ms=(model_start[0]-model_submit_time)*1000,
+                                           model_ms=(model_done-model_start[0])*1000,
+                                           total_ms=(model_done-request_received)*1000)
+                trace.record('model_done', chunk_id=request_id, **meta['diagnostics'],
+                             actions=result.get('pred_action'))
+            queued = self.zmq_server.sendMessage(client_id=client_id, data=result, meta=meta)
+            if trace:
+                trace.record('server_reply', chunk_id=request_id, queued=queued)
+            if timing_enabled:
+                now = time.perf_counter()
+                _TIMING_LOG.info(
+                    'request_id=%s decode_ms=%.1f queue_ms=%.1f model_ms=%.1f '
+                    'server_total_ms=%.1f response_enqueue_ms=%.1f response_queued=%s',
+                    request_id,
+                    (start_time - decode_start) * 1000 if decode_start is not None else 0.0,
+                    (model_start[0] - model_submit_time) * 1000 if model_start and model_start[0] is not None and model_submit_time is not None else 0.0,
+                    (model_done - model_start[0]) * 1000 if model_done is not None and model_start and model_start[0] is not None else inference_time * 1000,
+                    (model_done - request_received) * 1000 if model_done is not None and request_received is not None else inference_time * 1000,
+                    (now - model_done) * 1000 if model_done is not None else 0.0,
+                    queued)
             self.act_info['pred_action'] = result['pred_action']
         except Exception as e:
+            if timing_enabled:
+                _TIMING_LOG.exception('request_id=%s inference_failed_after_ms=%.1f',
+                                      request_id,
+                                      (time.perf_counter() - request_received) * 1000
+                                      if request_received is not None else 0.0)
+            if trace:
+                trace.record('model_error', chunk_id=request_id, stage='model_or_reply', error=str(e))
             print(f"Error in inference callback: {e}")
             import traceback
             traceback.print_exc()
@@ -261,3 +330,5 @@ class VLAServer:
             self.running = False
         self.executor.shutdown(wait=False)
         self.zmq_server.close()
+        if self.diagnostics:
+            self.diagnostics.close()

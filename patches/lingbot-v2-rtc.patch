@@ -1,0 +1,321 @@
+diff --git a/deploy/lingbot_vla_v2_policy.py b/deploy/lingbot_vla_v2_policy.py
+index 4215d37..d93fb23 100644
+--- a/deploy/lingbot_vla_v2_policy.py
++++ b/deploy/lingbot_vla_v2_policy.py
+@@ -100,6 +100,8 @@ class PolicyPreprocessMixin:
+         use_compile: bool = False,
+         capture_time: bool = False,
+         sample_compile_fn: callable = None,
++        known_actions=None,
++        known_mask=None,
+     ) -> Tensor:
+         """Run one model forward for a batch of already-transformed observations.
+ 
+@@ -121,6 +123,9 @@ class PolicyPreprocessMixin:
+         state = observation["state"]
+         image_grid_thw = observation.get("image_grid_thw", None)
+ 
++        if capture_time and known_actions is not None:
++            raise ValueError('RTC capture_time benchmark is not supported; use regular inference timing')
++
+         has_batch_dim = img_masks.ndim >= 2
+         if not has_batch_dim:
+             images = images.unsqueeze(0)
+@@ -162,6 +167,10 @@ class PolicyPreprocessMixin:
+                 gpu_times = [starts[i].elapsed_time(ends[i]) for i in range(iters)]
+                 print(f"sample_actions avg time: {sum(gpu_times)/len(gpu_times):.4f} ms, min time: {min(gpu_times):.4f} ms, max time: {max(gpu_times):.4f} ms")
+         else:
++            rtc_kwargs = {}
++            if known_actions is not None:
++                rtc_kwargs = dict(known_actions=known_actions.to(device=device, dtype=dtype),
++                                  known_mask=known_mask.to(device=device))
+             actions = sample_compile_fn(
+                             images.to(dtype=dtype, device=device),
+                             img_masks.to(device=device),
+@@ -169,6 +178,7 @@ class PolicyPreprocessMixin:
+                             lang_masks.to(device=device),
+                             state.to(dtype=dtype, device=device),
+                             image_grid_thw=self._to_device_image_grid_thw(image_grid_thw, device),
++                            **rtc_kwargs,
+             )
+ 
+         delta_time = time.time() - s1
+@@ -273,7 +283,9 @@ class LingbotVLAv2Server:
+         print(f"loading model from: {path_to_pi_model}")
+         
+         # load training config
+-        training_config_path = Path(path_to_pi_model).parent.parent.parent/'lingbotvla_cli.yaml'
++        training_config_path = getattr(self, 'training_config_path', None)
++        if training_config_path is None:
++            training_config_path = Path(path_to_pi_model).parent / 'lingbotvla_cli.yaml'
+         with open(training_config_path, 'r') as f:
+             training_config = yaml.safe_load(f)
+         f.close()
+@@ -415,6 +427,83 @@ class LingbotVLAv2Server:
+             observation['state'] = observation['state'].to(torch.bfloat16)
+         return observation
+ 
++    def _prepare_rtc_input(self, observation, applied):
++        """Map a raw absolute 16-D committed prefix to normalized model slots."""
++        prefix = observation.get('rtc_known_actions')
++        if prefix is None:
++            return None
++        prefix = torch.as_tensor(prefix, dtype=torch.float32)
++        if prefix.ndim != 2 or prefix.shape[1] != 16 or not 0 < prefix.shape[0] <= self.config.chunk_size:
++            raise ValueError('RTC prefix must have shape (1..chunk_size, 16)')
++        if not torch.isfinite(prefix).all():
++            raise ValueError('RTC prefix must be finite')
++        committed = len(prefix)
++        soft = observation.get('rtc_soft_arms')
++        if soft is not None:
++            soft = torch.as_tensor(soft, dtype=torch.float32)
++            if (soft.ndim != 2 or soft.shape[1] != 14 or not torch.isfinite(soft).all()
++                    or not 0 < len(soft) <= self.config.chunk_size - committed):
++                raise ValueError("Invalid RTC arm extension")
++            # Convert the extension with the correct per-offset training statistics.
++            extra = prefix[-1:].repeat(len(soft), 1)
++            extra[:, :14] = soft
++            prefix = torch.cat((prefix, extra))
++        transform = self.vla.feature_transform
++        raw_state = torch.as_tensor(observation['observation.state'], dtype=torch.float32)
++        raw_features = {key: torch.as_tensor(value) if isinstance(value, np.ndarray) else value
++                        for key, value in observation.items() if key in transform.org_features['images']}
++        raw_features.update({'action': prefix, 'observation.state': raw_state})
++        converted = transform.convert_features(raw_features, w_action=True)
++        for key in transform.actions:
++            if transform.action_subtract_state[key]:
++                if transform.action_relative_type.get(key) not in (None, 'none'):
++                    raise ValueError('RTC prototype supports joint-angle deltas only')
++                state_key = key.replace('action.', 'observation.state.')
++                converted[key] = converted[key] - converted[state_key]
++        converted = transform.normalizer.normalize(converted)
++        slots = []
++        mask_slots = []
++        for joint in transform.feature_config.joints:
++            key = f'action.{joint}'
++            width = transform.feature_config.joints_max_dim[joint]
++            value = converted.get(key)
++            if value is None:
++                slots.append(torch.zeros(prefix.shape[0], width))
++                mask_slots.append(torch.zeros(width, dtype=torch.bool))
++            else:
++                slots.append(F.pad(value, (0, width - value.shape[-1])))
++                mask_slots.append(F.pad(torch.ones(value.shape[-1], dtype=torch.bool),
++                                        (0, width - value.shape[-1])))
++        values = F.pad(torch.cat(slots, dim=-1),
++                       (0, self.config.max_action_dim - sum(x.shape[-1] for x in slots)))
++        dims = F.pad(torch.cat(mask_slots), (0, self.config.max_action_dim - sum(x.numel() for x in mask_slots)))
++        known = torch.zeros(self.config.chunk_size, self.config.max_action_dim)
++        mask = torch.zeros_like(known, dtype=torch.bool)
++        known[:prefix.shape[0]] = values
++        mask[:prefix.shape[0]] = dims
++        if not torch.equal(mask[0], applied['action_joint_mask']):
++            raise ValueError('RTC action layout differs from model action layout')
++        if soft is not None:
++            offset = 0
++            for joint in transform.feature_config.joints:
++                if joint == 'arm.position':
++                    break
++                offset += transform.feature_config.joints_max_dim[joint]
++            if not dims[offset:offset+14].all() or offset+14 > len(dims):
++                raise ValueError('Expected 14 mapped arm slots')
++            mask = mask.float()
++            mask[committed:] = 0
++            if observation.get('rtc_arm_only', False):
++                # Internal slots are padded: suppress everything except the
++                # mapped 14 arm dimensions, not simply the last two columns.
++                mask[:committed, :offset] = 0
++                mask[:committed, offset+14:] = 0
++                known[mask == 0] = 0
++            # Weights are applied at each flow step. Fade only the two arms.
++            u = torch.arange(1, len(soft)+1, dtype=torch.float32)/(len(soft)+1)
++            mask[committed:len(prefix), offset:offset+14] = (0.35*(1-u)**2*(1+2*u))[:, None]
++        return known, mask
++
+     @staticmethod
+     def _pad_and_stack_tensors(values):
+         shapes = [tuple(value.shape) for value in values]
+@@ -441,6 +530,9 @@ class LingbotVLAv2Server:
+         if not isinstance(observations, (list, tuple)) or len(observations) == 0:
+             raise ValueError("batch observation must be a non-empty list")
+         applied = [self._prepare_model_input(obs) for obs in observations] # bsize, dict{key }
++        rtc_inputs = [self._prepare_rtc_input(obs, item) for obs, item in zip(observations, applied)]
++        if any(value is not None for value in rtc_inputs) and not all(value is not None for value in rtc_inputs):
++            raise ValueError('RTC batch must provide constraints for every observation')
+         batch_observation = {}
+         for key in applied[0].keys():
+             values = [item[key] for item in applied]
+@@ -456,9 +548,18 @@ class LingbotVLAv2Server:
+             self.use_compile,
+             capture_time=False,
+             sample_compile_fn = self.sample_actions_fn,
++            known_actions=torch.stack([value[0] for value in rtc_inputs]) if rtc_inputs[0] is not None else None,
++            known_mask=torch.stack([value[1] for value in rtc_inputs]) if rtc_inputs[0] is not None else None,
+         )
+         
+         unnormalized_actions = self._unapply_batched_actions(applied, actions)
++        if rtc_inputs[0] is not None:
++            if list(self.action_key) != ['action']:
++                raise ValueError('RTC raw output clamping currently supports only the A2D action layout')
++            for index, observation in enumerate(observations):
++                prefix = np.asarray(observation['rtc_known_actions'], dtype=np.float32)
++                width = 14 if observation.get('rtc_arm_only', False) else 16
++                unnormalized_actions['action'][index, :len(prefix), :width] = prefix[:, :width]
+         if return_normalized:
+             return unnormalized_actions, actions
+         return unnormalized_actions
+diff --git a/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py b/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py
+index b139671..24d33af 100644
+--- a/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py
++++ b/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py
+@@ -971,6 +971,8 @@ class FlowMatchingV2(FlowMatchingV1):
+         state,
+         noise=None,
+         image_grid_thw=None,
++        known_actions=None,
++        known_mask=None,
+     ) -> Tensor:
+         """Do a full Qwen3-VL inference forward and compute the action."""
+         bsize = state.shape[0]
+@@ -985,6 +987,9 @@ class FlowMatchingV2(FlowMatchingV1):
+             )
+             noise = torch.randn(actions_shape, device=device, dtype=dtype)
+ 
++        from .rtc_conditioning import apply_rtc_conditioning, prepare_rtc_conditioning
++        rtc_conditioning = prepare_rtc_conditioning(noise, known_actions, known_mask)
++
+         (
+             prefix_embs,
+             prefix_pad_masks,
+@@ -1032,6 +1037,7 @@ class FlowMatchingV2(FlowMatchingV1):
+         while time >= -dt / 2:
+             count += 1
+             expanded_time = time.expand(bsize)
++            x_t = apply_rtc_conditioning(x_t, time, rtc_conditioning)
+             v_t = predict_velocity_fn(
+                 state,
+                 prefix_pad_masks,
+@@ -1043,6 +1049,8 @@ class FlowMatchingV2(FlowMatchingV1):
+ 
+             x_t += dt * v_t
+             time += dt
++        if rtc_conditioning is not None:
++            x_t = apply_rtc_conditioning(x_t, torch.zeros_like(time), rtc_conditioning)
+         print(f"Denoise {count} steps")
+         return x_t
+ 
+diff --git a/lingbotvla/models/vla/lingbot_vla/rtc_conditioning.py b/lingbotvla/models/vla/lingbot_vla/rtc_conditioning.py
+new file mode 100644
+index 0000000..a6d9860
+--- /dev/null
++++ b/lingbotvla/models/vla/lingbot_vla/rtc_conditioning.py
+@@ -0,0 +1,37 @@
++"""Optional action inpainting for offline Real Time Chunking experiments."""
++
++import torch
++
++
++def prepare_rtc_conditioning(noise, known_actions, known_mask):
++    """Validate a normalized action constraint and keep one fixed noise sample."""
++    if known_actions is None and known_mask is None:
++        return None
++    if known_actions is None or known_mask is None:
++        raise ValueError("RTC requires both known_actions and known_mask")
++    if known_actions.shape != noise.shape or known_mask.shape != noise.shape:
++        raise ValueError("RTC action and mask shapes must match sampled actions")
++    if known_mask.dtype != torch.bool and not known_mask.is_floating_point():
++        raise ValueError("RTC known_mask must be boolean or floating point")
++    if known_actions.device != noise.device or known_mask.device != noise.device:
++        raise ValueError("RTC constraints must be on the action device")
++    if not torch.isfinite(known_actions).all():
++        raise ValueError("RTC known_actions must be finite")
++    if known_mask.is_floating_point():
++        if not ((known_mask >= 0) & (known_mask <= 1)).all():
++            raise ValueError("RTC confidence must be finite and in [0,1]")
++        known_mask = known_mask.to(dtype=noise.dtype)
++    return known_actions.to(dtype=noise.dtype), known_mask, noise.clone()
++
++
++def apply_rtc_conditioning(x_t, time, conditioning):
++    """Put known actions on the straight flow path at time t (noise=1, data=0)."""
++    if conditioning is None:
++        return x_t
++    known_actions, known_mask, fixed_noise = conditioning
++    t = time.to(dtype=x_t.dtype).clamp(0, 1)
++    known_path = t * fixed_noise + (1 - t) * known_actions
++    if known_mask.dtype == torch.bool:
++        return torch.where(known_mask, known_path, x_t)
++    # Preserve committed values exactly even in bfloat16.
++    return torch.where(known_mask == 1, known_path, torch.lerp(x_t, known_path, known_mask))
+diff --git a/tests/test_rtc_conditioning.py b/tests/test_rtc_conditioning.py
+new file mode 100644
+index 0000000..0a7c406
+--- /dev/null
++++ b/tests/test_rtc_conditioning.py
+@@ -0,0 +1,66 @@
++import pytest
++import torch
++
++from lingbotvla.models.vla.lingbot_vla.rtc_conditioning import (
++    apply_rtc_conditioning,
++    prepare_rtc_conditioning,
++)
++
++
++def test_known_actions_follow_fixed_noise_path_and_finish_exactly():
++    noise = torch.tensor([[[0.8, -0.5], [0.2, 0.4]]])
++    actions = torch.tensor([[[0.1, 0.9], [0.3, -0.2]]])
++    mask = torch.tensor([[[True, False], [True, False]]])
++    conditioning = prepare_rtc_conditioning(noise, actions, mask)
++    intermediate = apply_rtc_conditioning(torch.zeros_like(noise), torch.tensor(0.5), conditioning)
++    assert torch.allclose(intermediate[mask], ((noise + actions) / 2)[mask])
++    assert torch.count_nonzero(intermediate[~mask]) == 0
++    final = apply_rtc_conditioning(torch.ones_like(noise), torch.tensor(-0.01), conditioning)
++    assert torch.equal(final[mask], actions[mask])
++    assert torch.equal(final[~mask], torch.ones_like(noise)[~mask])
++
++
++def test_rtc_is_optional_and_rejects_bad_constraints():
++    noise = torch.zeros(1, 2, 3)
++    assert prepare_rtc_conditioning(noise, None, None) is None
++    assert apply_rtc_conditioning(noise, torch.tensor(0.5), None) is noise
++    with pytest.raises(ValueError, match="both"):
++        prepare_rtc_conditioning(noise, noise, None)
++    with pytest.raises(ValueError, match="shapes"):
++        prepare_rtc_conditioning(noise, noise[:, :1], torch.zeros_like(noise, dtype=torch.bool))
++    with pytest.raises(ValueError, match="boolean"):
++        prepare_rtc_conditioning(noise, noise, noise.long())
++
++
++def test_flow_prefix_changes_unmasked_tail_with_same_noise():
++    from types import SimpleNamespace as NS
++    from lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla_v2 import FlowMatchingV2
++    # Exercise the production sampling loop. A deterministic, coupled velocity
++    # field makes a final output overwrite alone insufficient to pass this test.
++    mask = torch.ones((1, 2), dtype=torch.bool)
++    model = NS(config=NS(num_steps=5, use_cache=True),
++               embed_prefix=lambda *a, **kw: (None, mask, mask, None, None, None),
++               qwenvl_with_expert=NS(forward=lambda **kw: (None, None, None)),
++               predict_velocity=lambda s, m, kv, x, t, **kw: x[:, :1].expand_as(x))
++    noise = torch.ones(1, 5, 2)
++    prefix = torch.zeros_like(noise)
++    known = torch.zeros_like(noise, dtype=torch.bool)
++    known[:, :2] = True
++    def run(**kwargs):
++        return FlowMatchingV2.sample_actions(model, None, None, None, None,
++                                             torch.zeros(1, 2), noise=noise.clone(), **kwargs)
++    normal = run()
++    rtc = run(known_actions=prefix, known_mask=known)
++    assert torch.equal(rtc[known], prefix[known])
++    assert not torch.equal(normal[~known], rtc[~known])
++
++
++def test_soft_weights_preserve_prefix_and_free_tail():
++    noise = torch.ones(1, 3, 1, dtype=torch.bfloat16)
++    known = torch.zeros_like(noise)
++    mask = torch.tensor([[[1.], [.25], [0.]]])
++    c = prepare_rtc_conditioning(noise, known, mask)
++    y = apply_rtc_conditioning(noise, torch.tensor(0.), c)
++    assert torch.equal(y.flatten(), torch.tensor([0., .75, 1.], dtype=noise.dtype))
++    with pytest.raises(ValueError, match='confidence'):
++        prepare_rtc_conditioning(noise, known, mask*2)

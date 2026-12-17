@@ -17,9 +17,12 @@ from client.utils.util import run_time_decorator
 from client.utils.multi_thread_timer import MultiThreadTimer
 from client.core.zmq_client import ZMQClient
 from client.core.joint_trace import JointTrace
+from client.core.g1_recorder import Recorder
+from client.core.g1_rtc_archive import CAMERAS
 from client.core.mask_preview import HeadMaskPreview
 from server.models.lingbot_image_profile import ImageProfile
 from client.core.inter_chunk_fuser import InterChunkFuser
+from client.core.g1_limits import limit_predictions
 from client.core.intra_chunk_smoother import IntraChunkSmoother
 from client.core.realtime_data_manager import RealtimeDataManager
 from client.core.task_language_manager import TaskLanguageManager
@@ -104,6 +107,19 @@ class VLAClient:
         self.task_language_manager = task_language_manager
         self.vla_zmq = vla_zmq_client
         self.robot = robot
+        self.live_rtc = None
+        policy_mode = os.getenv('G1_POLICY_MODE', 'a')
+        if policy_mode not in ('a', 'rtc'):
+            raise ValueError('G1_POLICY_MODE must be a or rtc')
+        if policy_mode == 'rtc':
+            from client.core.g1_rtc_live import LiveRTC
+            join = self._local_join_options()
+            if not join or join[-1] is None or self.robot.rtc_history is None:
+                raise ValueError('Balanced RTC requires the G1 Smooth A worker')
+            self.live_rtc = LiveRTC(self.robot.rtc_history)
+        self.logger.info('G1 inference mode: %s', policy_mode)
+        if hasattr(robot, 'set_policy_period_ms'):
+            robot.set_policy_period_ms(self.config.controller.period)
         self.intra_chunk_smoother.set_action_layout(action_layout=self.robot.config.action_layout)
         # Initialize the dataset writer with the provided recording configuration
         self.shared_memory_manager = SharedMemoryManager(ring_size=30)
@@ -151,8 +167,28 @@ class VLAClient:
         self.camera_shape_dict = None
         self.joint_trace = None
         self._trace_command_id = 0
+        self._last_empty = 0
         trace_joint = os.environ.get('OPEN_RAIL_TRACE_JOINT')
-        if trace_joint is not None:
+        robot_type = getattr(getattr(self.config, 'robots', None), 'type', None)
+        if (trace_joint is None and os.environ.get('G1_DIAGNOSTICS') == '1'
+                and getattr(robot_type, 'value', robot_type) == 'agibot_g1'):
+            try:
+                root = Path(os.environ.get('G1_LOG_DIR', 'logs/g1_diagnostics')).resolve()
+                directory = root / f'run-{time.time_ns()}'
+                self.joint_trace = Recorder(directory, 'client')
+                self.robot.configure_joint_trace(str(directory), 'all')
+                self.diagnostic('session_config', policy_mode=policy_mode, control_period_ms=self.config.controller.period,
+                                raw_fps=self.config.controller.raw_fps, speed=self.config.controller.speed,
+                                intra_chunk=self.config.intra_chunk.intra_chunk_mode,
+                                inter_chunk=self.config.inter_chunk.inter_chunk_mode,
+                                infer_timeout_ms=self.config.vla_zmq.infer_timeout)
+                self.logger.info('G1 diagnostics: %s', directory)
+            except Exception:
+                self.logger.exception('Full diagnostics unavailable')
+                if self.joint_trace:
+                    self.joint_trace.close()
+                self.joint_trace = None
+        elif trace_joint is not None:
             if not hasattr(self.robot, 'configure_joint_trace'):
                 raise ValueError('Joint tracing currently requires the G1 robot adapter')
             root = Path(os.environ.get('OPEN_RAIL_TRACE_DIR', 'logs/joint_traces')).resolve()
@@ -169,6 +205,11 @@ class VLAClient:
         self.logger.info('VLAClient initialized.')
 
     ######################### VLAClient APIs #########################
+    def diagnostic(self, event, **fields):
+        trace = getattr(self, 'joint_trace', None)
+        if getattr(trace, 'full', False):
+            trace.record(event, **fields)
+
     def start_observe(self):
         """
         Starts the observation process by activating the observation thread.
@@ -185,10 +226,12 @@ class VLAClient:
         if not self.process_observe_thread.is_alive():
             self.process_observe_thread.start()
         self.logger.info('VLAClient observe thread started.')
+        self.diagnostic('observe_started')
 
     def stop_observe(self):
         self.is_observe_thread_running = False
         self.logger.info('VLAClient observe thread stopped.')
+        self.diagnostic('observe_stopped')
 
     def start_inference(self):
         self.is_running = True
@@ -205,11 +248,13 @@ class VLAClient:
         else:
             self.is_inference_thread_running = True
         self.logger.info('VLAClient inference thread started.')
+        self.diagnostic('inference_started')
 
     def stop_inference(self):
         self.is_inference_thread_running = False
         self.realtime_data_manager.interrupt_wait_for_next()
         self.logger.info('VLAClient inference thread stopped.')
+        self.diagnostic('inference_stopped')
 
     def start_control(self):
         self.is_running = True
@@ -218,10 +263,18 @@ class VLAClient:
                 return
             prepare_policy_control = getattr(self.robot, 'prepare_policy_control', None)
             if prepare_policy_control is not None:
-                prepare_policy_control()
+                try:
+                    prepare_policy_control()
+                except Exception as exc:
+                    self.diagnostic('control_start_error', error=str(exc))
+                    raise
             resume_controls = getattr(self.robot, 'resume_controls', None)
             if resume_controls is not None:
                 resume_controls()
+            if getattr(self, 'live_rtc', None):
+                self.live_rtc.plan = None
+                self.live_rtc.latency.samples.clear()
+                self._rtc_request_ns = None
             self.is_control_thread_running = True
             if getattr(self, 'joint_trace', None):
                 self.joint_trace.record('control_start')
@@ -245,6 +298,8 @@ class VLAClient:
         self.realtime_data_manager.interrupt_wait_for_next()
     
     def set_control_period(self, period) -> None:
+        if hasattr(self.robot, 'set_policy_period_ms'):
+            self.robot.set_policy_period_ms(period)
         self.control_thread_timer.set_interval(period)
         if getattr(self, 'joint_trace', None):
             self.joint_trace.record('control_period_applied', period_ms=float(period))
@@ -426,6 +481,7 @@ class VLAClient:
         }
         trace = getattr(self, 'joint_trace', None)
         status['joint_trace'] = trace.status if trace else None
+        status['g1_policy'] = self.live_rtc.status if getattr(self, 'live_rtc', None) else {'mode':'a'}
         status.update(self.realtime_data_manager.runtime_status)
         return status
 
@@ -583,6 +639,7 @@ class VLAClient:
                         wait_time=self.config.controller.wait_time / 1000,
                     )
             except Exception as exc:
+                self.diagnostic('inference_error', error=str(exc))
                 consecutive_errors += 1
                 self.inference_error_count += 1
                 self.inference_error = f'{type(exc).__name__}: {exc}'
@@ -618,14 +675,25 @@ class VLAClient:
                     if not self.is_control_thread_running:
                         return
                     trace = getattr(self, 'joint_trace', None)
-                    if trace:
+                    trace_context = None
+                    if trace or getattr(self.robot, '_robot_type', None) == 'agibot_g1':
                         sample, trace_context = self.realtime_data_manager.get_action_fitted(with_trace=True)
                         action_fitted, action_raw, vel_fitted, acc_fitted = sample
                     else:
                         action_fitted, action_raw, vel_fitted, acc_fitted = self.realtime_data_manager.get_action_fitted()
+                    if action_fitted is None and getattr(trace, 'full', False):
+                        now = time.monotonic()
+                        if now-self._last_empty > 0.5:
+                            trace.record('empty_action')
+                            self._last_empty = now
                     if action_fitted is not None:
                         delay_steps = int(getattr(self.config.controller, 'gripper_delay_steps', 0))
                         delay_options = {}
+                        join = trace_context.get('local_join') if trace_context else None
+                        if join is not None:
+                            slope = np.zeros(14) if trace_context['held_last'] else vel_fitted[:14].copy()
+                            acceleration = np.zeros(14) if trace_context['held_last'] else acc_fitted[:14].copy()
+                            delay_options['local_motion'] = (join, slope, acceleration)
                         if delay_steps:
                             delay_options['gripper_delay_s'] = delay_steps * self.observe_period
                         if trace:
@@ -633,6 +701,9 @@ class VLAClient:
                             trace_context.update(command_id=self._trace_command_id,
                                                  submit_ns=time.perf_counter_ns())
                             trace.record('command_submit', **trace_context,
+                                         **(dict(target=action_fitted.copy(), raw=action_raw.copy(),
+                                                 velocity=vel_fitted.copy(), acceleration=acc_fitted.copy())
+                                            if getattr(trace, 'full', False) else {}),
                                          q=float(action_fitted[trace.joint]),
                                          planned_velocity=float(vel_fitted[trace.joint]),
                                          planned_acceleration=float(acc_fitted[trace.joint]))
@@ -641,6 +712,7 @@ class VLAClient:
                             self.robot.control_robot(action_fitted, **delay_options)
             except Exception as exc:
                 self._stop_control_thread_on_error()
+                self.diagnostic('control_error', error=str(exc))
                 self.logger.error("Robot control failed: %s", exc)
                 raise
 
@@ -693,6 +765,17 @@ class VLAClient:
     #             observe_period=self.observe_period / 1000,
     #             control_period=self.config.controller.period / 1000
     #             )
+    def _local_join_options(self):
+        if (getattr(self.robot, '_robot_type', None) != 'agibot_g1'
+                or self.config.inter_chunk.inter_chunk_mode != 'smooth_velocity'):
+            return None
+        cfg = self.config.inter_chunk.smooth_velocity
+        gains = (float(cfg.k_p), float(cfg.k_d), float(cfg.kf_vel), float(cfg.kf_acc))
+        return (float(self.config.controller.period) / 1000.,
+                float(cfg.get('max_vel', 3.)), float(cfg.get('max_acc', 10.)),
+                float(cfg.get('window_ms', 60.)) / 1000.,
+                gains if cfg.get('g1_full_pd', True) else None)
+
     @run_time_decorator
     def _inference_first(self):
         """First inference step, which initializes the control pipeline.
@@ -757,7 +840,14 @@ class VLAClient:
             self.realtime_data_manager.set_inter_traj_time_marker()
             target_chunk_index = self.realtime_data_manager.get_start_chunk_index(timestamps_fitted)
             # currt_action, currt_vel, currt_acc = self.realtime_data_manager.get_current_state()
+            if getattr(self.joint_trace, 'full', False):
+                self.diagnostic('intra_chunk', **action_data.get('_trace', {}),
+                                target_index=int(target_chunk_index), grid_s=timestamps_fitted.copy(),
+                                positions=action_chunk_fitted.copy(), velocity=vel_chunk_fitted.copy(),
+                                acceleration=acc_chunk_fitted.copy())
+            local_join = self._local_join_options()
             action_chunk_smoothed, vel_chunk_smoothed, acc_chunk_smoothed, target_chunk_index = self.inter_chunk_fuser.process(
+                defer_to_worker=local_join is not None,
                 next_action_chunk=action_chunk_fitted,
                 next_vel_chunk=vel_chunk_fitted,
                 next_acc_chunk=acc_chunk_fitted,
@@ -769,6 +859,12 @@ class VLAClient:
                 joint_indices=None,
                 step_indices=None,
             )
+            if getattr(self.joint_trace, 'full', False):
+                self.diagnostic('inter_chunk', **action_data.get('_trace', {}),
+                                deferred_to_sdk=local_join is not None,
+                                target_index=int(target_chunk_index), control=self.is_control_thread_running,
+                                positions=action_chunk_smoothed.copy(), velocity=vel_chunk_smoothed.copy(),
+                                acceleration=acc_chunk_smoothed.copy())
             # Record control timestamp
             self.realtime_data_manager.set_control_time_marker()
             self.realtime_data_manager.update_action_chunk_fitted(
@@ -780,7 +876,7 @@ class VLAClient:
                 prob_progress=task_progress_fitted,
                 step_indices=self.robot.get_step_indices(),
                 gripper_offset=self.config.controller.gripper_offset,
-                trace_context=action_data.get('_trace'),
+                trace_context=action_data.get('_trace'), local_join=local_join,
             )
 
             # Compute average inference and trajectory fitting times
@@ -854,9 +950,17 @@ class VLAClient:
 
             self.realtime_data_manager.set_inter_traj_time_marker()
             target_chunk_index = self.realtime_data_manager.get_start_chunk_index(timestamps_fitted)
-            currt_action, currt_vel, currt_acc = self.realtime_data_manager.get_current_state()
+            local_join = self._local_join_options()
+            currt_action, currt_vel, currt_acc = ((None, None, None) if local_join is not None
+                                                 else self.realtime_data_manager.get_current_state())
             # Use inter chunk fusion when control thread is running, otherwise use intra chunk smoother output directly for visualization and monitoring
+            if getattr(self.joint_trace, 'full', False):
+                self.diagnostic('intra_chunk', **action_data.get('_trace', {}),
+                                target_index=int(target_chunk_index), grid_s=timestamps_fitted.copy(),
+                                positions=action_chunk_fitted.copy(), velocity=vel_chunk_fitted.copy(),
+                                acceleration=acc_chunk_fitted.copy())
             action_chunk_smoothed, vel_chunk_smoothed, acc_chunk_smoothed, target_chunk_index = self.inter_chunk_fuser.process(
+                defer_to_worker=local_join is not None,
                 next_action_chunk=action_chunk_fitted,
                 next_vel_chunk=vel_chunk_fitted,
                 next_acc_chunk=acc_chunk_fitted,
@@ -868,6 +972,12 @@ class VLAClient:
                 joint_indices=self.robot.get_joint_indices() if self.is_control_thread_running else None,
                 step_indices=self.robot.get_step_indices() if self.is_control_thread_running else None,
             )
+            if getattr(self.joint_trace, 'full', False):
+                self.diagnostic('inter_chunk', **action_data.get('_trace', {}),
+                                deferred_to_sdk=local_join is not None,
+                                target_index=int(target_chunk_index), control=self.is_control_thread_running,
+                                positions=action_chunk_smoothed.copy(), velocity=vel_chunk_smoothed.copy(),
+                                acceleration=acc_chunk_smoothed.copy())
             # Record control timestamp
             self.realtime_data_manager.set_control_time_marker()
             self.realtime_data_manager.update_action_chunk_fitted(
@@ -879,7 +989,7 @@ class VLAClient:
                 prob_progress=task_progress_fitted,
                 step_indices=self.robot.get_step_indices(),
                 gripper_offset=self.config.controller.gripper_offset,
-                trace_context=action_data.get('_trace'),
+                trace_context=action_data.get('_trace'), local_join=local_join,
             )
 
             # Compute average inference and trajectory fitting times
@@ -1067,7 +1177,14 @@ class VLAClient:
                 context = action_raw.get('_trace', {})
                 server_status = getattr(getattr(self, 'vla_zmq', None), 'status', {})
                 trace.record('model_chunk', **context,
+                             **(dict(actions=np.array(pred_action, copy=True),
+                                     bezier_ms=getattr(getattr(self.config.inter_chunk, 'bezier', None), 'duration_ms', None))
+                                if getattr(trace, 'full', False) else {}),
                              model_path=server_status.get('model_path'),
+                             rtc_release=(action_raw.get('ext') or {}).get('rtc_release'),
+                             rtc_steps=(action_raw.get('ext') or {}).get('rtc_steps'),
+                             rtc_arm_only=(action_raw.get('ext') or {}).get('rtc_arm_only'),
+                             rtc_reversals=(action_raw.get('ext') or {}).get('rtc_reversals'),
                              observation_pc_s=float(loc_timestamp),
                              device_observation_stamp=int(ref_timestamp),
                              observation_joint_rad=(action_raw.get('_trace_observation_q') if trace.joint < 14 else None),
@@ -1082,6 +1199,8 @@ class VLAClient:
                              inter_chunk_mode=self.config.inter_chunk.inter_chunk_mode,
                              q=[float(point[trace.joint]) for point in pred_action])
             
+            if getattr(self.robot, '_robot_type', None) == 'agibot_g1':
+                action_chunk = list(limit_predictions(action_chunk))
             # Set first frame timestamp to observation reference timestamp
             timestamp_chunk[0] = ref_timestamp
             return action_chunk, timestamp_chunk, loc_timestamp
@@ -1103,17 +1222,60 @@ class VLAClient:
                 if isinstance(frame, dict) and isinstance(frame.get('obs'), dict):
                     frame['obs']['language'] = [language]
         request_id = self._next_request_id()
+        timing_enabled = os.environ.get('OPEN_RAIL_INFER_TRACE', '').lower() in ('1', 'true', 'yes', 'on')
+        frame = data[-1] if isinstance(data, list) else data
+        rtc = getattr(self, 'live_rtc', None)
+        prefix = None
+        if rtc and self.is_control_thread_running:
+            prefix = rtc.prefix(frame['loc_timestamp'], self._local_join_options(), self.observe_period)
+            if prefix is None:
+                rtc.fallback += 1
+                if rtc.fallback == 1 or rtc.fallback % 50 == 0:
+                    self.logger.info('RTC using A for this request (%s), fallback=%d', rtc.reason, rtc.fallback)
         request_ns = time.perf_counter_ns()
+        if prefix is not None:
+            previous = getattr(self, '_rtc_request_ns', None)
+            obs = dict(frame['obs'], rtc_known_actions=prefix, rtc_soft=True,
+                       rtc_release='balanced', rtc_frame_s=self.observe_period,
+                       rtc_cycle_s=None if previous is None else (request_ns-previous)*1e-9)
+            frame = dict(frame, obs=obs)
+            data = [*data[:-1], frame] if isinstance(data, list) else frame
+        request_started = time.perf_counter() if timing_enabled else None
         # start_time = time.time()
+        if getattr(getattr(self, 'joint_trace', None), 'full', False):
+            frame = data[-1] if isinstance(data, list) else data
+            obs = frame['obs']
+            images = None
+            if getattr(getattr(self.joint_trace, 'archive', None), 'enabled', False):
+                # Already encoded for ZMQ. No new capture, resizing or JPEG compression.
+                images = {key: bytes(obs[key]) for key in CAMERAS if key in obs}
+            self.diagnostic('request', chunk_id=request_id, timeout_ms=timeout_ms,
+                            _rtc_cameras=images, language=list(obs.get('language', [])),
+                            rtc_known_actions=prefix, rtc_cycle_s=obs.get('rtc_cycle_s'),
+                            rtc_status=rtc.status if rtc else None,
+                            observation_pc_s=frame.get('loc_timestamp'), request_ns=request_ns,
+                            controlling=getattr(self, 'is_control_thread_running', False),
+                            state=np.array(frame['obs']['state'], copy=True),
+                            ref_timestamp=frame.get('ref_timestamp'))
         if not self.vla_zmq.sendMessage(data, meta={'request_id': request_id}):
+            self.diagnostic('send_failed', chunk_id=request_id)
+            if timing_enabled:
+                self.logger.warning('infer_trace request_id=%s send_failed=true', request_id)
             return None
         # end_time = time.time()
         # print(f"Debug: Net Time = {(end_time - start_time) * 1000} ms")
 
+        self._rtc_request_ns = request_ns
         deadline = time.perf_counter() + timeout_ms / 1000.0
         while True:
             remain_s = deadline - time.perf_counter()
             if remain_s <= 0:
+                self.diagnostic('request_timeout', chunk_id=request_id,
+                                elapsed_ms=(time.perf_counter_ns()-request_ns)/1e6,
+                                connected=getattr(self.vla_zmq, 'is_connected', None))
+                if timing_enabled:
+                    self.logger.warning('infer_trace request_id=%s client_wait_ms=%.1f outcome=timeout',
+                                        request_id, (time.perf_counter() - request_started) * 1000)
                 return None
             
             # start_time = time.time()
@@ -1122,10 +1284,37 @@ class VLAClient:
             # print(f"Debug: Infer Time = {(end_time - start_time) * 1000} ms")
 
             if msg is None:
+                self.diagnostic('request_timeout', chunk_id=request_id,
+                                elapsed_ms=(time.perf_counter_ns()-request_ns)/1e6,
+                                connected=getattr(self.vla_zmq, 'is_connected', None))
                 self.logger.error(f"Received None from server.")
                 return None
             meta = msg.get('meta') or {}
+            self.diagnostic('response', chunk_id=request_id, received_id=meta.get('request_id'),
+                            accepted=meta.get('request_id') == request_id,
+                            elapsed_ms=(time.perf_counter_ns()-request_ns)/1e6,
+                            server=meta.get('diagnostics'))
             if meta.get('request_id') == request_id:
+                if timing_enabled:
+                    self.logger.info('infer_trace request_id=%s client_roundtrip_ms=%.1f server_reported_ms=%s',
+                                     request_id, (time.perf_counter() - request_started) * 1000,
+                                     meta.get('avg_infer_time'))
+                if rtc and isinstance(msg.get('data'), dict):
+                    reply = msg['data']
+                    if prefix is not None:
+                        info = reply.get('ext') or {}
+                        actions = np.asarray(reply['pred_action'])
+                        if (info.get('rtc_release') != 'balanced' or info.get('rtc_prefix') != len(prefix)
+                                or not info.get('rtc_arm_only') or 'rtc_reversals' not in info
+                                or not np.array_equal(actions[:len(prefix),:14], prefix[:,:14])):
+                            raise RuntimeError('RTC response mismatch. Check that the updated G1 server is running.')
+                        rtc.applied += 1
+                        if rtc.applied == 1 or rtc.applied % 100 == 0:
+                            self.logger.info('RTC balanced active: prefix=%d applied=%d fallback=%d',
+                                             len(prefix), rtc.applied, rtc.fallback)
+                    rtc.remember(reply['pred_action'], frame['loc_timestamp'], self.observe_period)
+                    reply['_trace'] = dict(chunk_id=request_id, request_ns=request_ns,
+                                           response_ns=time.perf_counter_ns())
                 if getattr(self, 'joint_trace', None) and isinstance(msg.get('data'), dict):
                     msg['data']['_trace'] = dict(chunk_id=request_id,
                                                  request_ns=request_ns,

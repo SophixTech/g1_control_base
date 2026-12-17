@@ -1503,6 +1503,7 @@ def _stop_control(vla_client):
 def _pause_vla_client(vla_client) -> dict:
     # main threads status
     state = _thread_state(vla_client)
+    vla_client.diagnostic('pause', state=state)
     # print(f"_pause_vla_client with state: {state}")
     if state.get("observe_running", False):
         _stop_observe(vla_client)
@@ -1515,6 +1516,7 @@ def _pause_vla_client(vla_client) -> dict:
 
 def _resume_vla_client(vla_client, state: Optional[dict] = None):
     state = state or {}
+    vla_client.diagnostic('resume', state=state)
     if state.get("observe_running", False):
         _start_observe(vla_client)
 
@@ -1549,6 +1551,7 @@ async def _bg_resume_and_broadcast(vla_client):
                 client_state.paused = False
             await _broadcast_to_web({"type": "status", "data": _status_payload(vla_client, "Client resumed.", running=True, paused=False)})
         except Exception as e:
+            vla_client.diagnostic('resume_error', error=str(e))
             logger.exception(f"Resume failed: {e}")
 
 async def _bg_toggle_control_and_broadcast(vla_client):
@@ -1811,7 +1814,8 @@ def _require_runtime(command_name: str):
 
 
 async def _run_web_control(command: str, req: ManualControlRequest):
-    _, robot = _require_runtime(command)
+    vla_client, robot = _require_runtime(command)
+    vla_client.diagnostic('manual_request', command=command)
     if robot.current_state is None:
         raise HTTPException(400, 'Current robot state is unavailable. Start observation first.')
     data = {
@@ -1835,6 +1839,7 @@ async def client_control_reset(req: Optional[ManualControlRequest] = Body(defaul
 
 async def _client_control_reset(req: Optional[ManualControlRequest]):
     vla_client, robot = _require_runtime('reset')
+    vla_client.diagnostic('reset_request')
     try:
         with client_state.lock:
             if not client_state.paused:

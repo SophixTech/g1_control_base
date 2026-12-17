@@ -32,6 +32,8 @@ scripts/run_lingbot_v2_server.sh \
 ```
 
 
+默认 `--moe_implementation auto` 使用 fused 动作专家。加载时按专家编号在内存中堆叠 eager 权重，已有 fused 权重直接加载。启动日志的 `converted_layers=36/36` 表示转换了 36 层，`0/36` 表示布局已匹配。原始文件保持不变。若需回退到逐专家计算，在命令末尾加 `--moe_implementation eager` 并重启服务。该选项与 `--use_compile` 独立。加载失败会报错，不会静默切换模式。
+
 原生 V2 loader 从 `hf_ckpt` 向上三级读取训练配置，目录应为：
 
 ```text
@@ -116,3 +118,5 @@ PCHIP 插值连续关节，夹爪等阶跃通道保持最近一个原始值。B�
 在推理服务启动命令后追加 `--image-mask-enabled --image-mask-path /绝对路径/mask.png` 即可为头部相机启用遮罩。白色保留，黑色置零。`--image-mask-camera` 可选择头部或任一腕部的原始相机字段。服务端在解码后、裁剪和模型预处理前应用遮罩。网页的“头部 Mask 预览”开关单独控制显示。
 
 V2 默认继承训练 YAML 中的 `data.image_mask_enabled`、`image_mask_path` 和 `image_mask_camera`；未配置时关闭。`--no-image-mask-enabled` 强制关闭。训练配置中的相对路径以 V2 源码目录为基准，命令行建议使用绝对路径。遮罩尺寸应与目标画面匹配；1280×800 头部图像可缩放后使用 768×480 遮罩。也支持含 `height`、`width`、`rows` 的 JSON，每行列出保留像素的左闭右开区间。
+
+[12 月 17 日 RTC 简报、模型补丁和启动方式](RTC-1217.md)

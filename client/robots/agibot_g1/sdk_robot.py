@@ -19,3 +19,70 @@ class Robot(RobotDds):
         request.joint_states.extend(values)
         request.joint_flag = 3
         return self._body_pose_client.send_request(request)
+
+    # Tap existing subscriptions only. No extra publishers or SDK reads.
+    diagnostics = None
+
+    def arm_joint_state_callback(self, msg):
+        try:
+            return super().arm_joint_state_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('arm_joint_state', msg)
+
+    def whole_body_status_callback(self, msg):
+        try:
+            return super().whole_body_status_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('whole_body_status', msg)
+
+    def waist_joint_state_callback(self, msg):
+        try:
+            return super().waist_joint_state_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('waist_state', msg)
+
+    def head_joint_state_callback(self, msg):
+        try:
+            return super().head_joint_state_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('neck_state', msg)
+
+    def left_arm_force_callback(self, msg):
+        try:
+            return super().left_arm_force_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('left_arm_data', msg)
+
+    def left_ee_data_callback(self, msg):
+        try:
+            return super().left_ee_data_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('left_ee_data', msg)
+
+    def right_arm_force_callback(self, msg):
+        try:
+            return super().right_arm_force_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('right_arm_data', msg)
+
+    def right_ee_data_callback(self, msg):
+        try:
+            return super().right_ee_data_callback(msg)
+        finally:
+            trace = self.diagnostics
+            if trace is not None:
+                trace.message('right_ee_data', msg)
