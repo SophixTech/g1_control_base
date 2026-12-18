@@ -4,6 +4,21 @@ import time
 import numpy as np
 
 
+def suppress_gripper_echo(actions, last, k):
+    """Suppress a transient reversal at the prefix edge using this plan alone."""
+    edge = k - 1
+    if edge < 0 or edge + 4 >= len(actions) or not np.isfinite(actions[:, 14:]).all():
+        return actions
+    out = actions.copy()
+    for side, prior in enumerate(last):
+        x = np.clip(actions[:, 14 + side], 0., 1.)
+        # At 39 Hz the two confirmation points are 77 and 103 ms ahead.
+        if (abs(x[edge] - prior) > .5 and abs(x[edge + 3] - prior) < .25
+                and abs(x[edge + 4] - prior) < .25):
+            out[max(edge - 2, 0):edge + 3, 14 + side] = prior
+    return out
+
+
 class SdkHistory:
     """One writer; never wait for the inference thread in a control callback."""
     size = 128
@@ -73,6 +88,16 @@ class LiveRTC:
         m.commit(zero, 0, .00375)
         p = m.preview(zero,zero,zero,4000000,0,.00375,gains=(10.,4.,4.,.3),target_acc=zero)
         m.guard_send(p,4000000,3.,10.)
+
+    def filter_gripper(self, actions, k):
+        snap = self.history.snapshot()
+        if snap is None:
+            return actions
+        now, rows = snap
+        grips = rows[rows[:, 2] == -1]
+        if not len(grips) or now - grips[-1, 1] >= 60_000_000:
+            return actions
+        return suppress_gripper_echo(actions, grips[-1, 3:5], k)
 
     def remember(self, actions, observation, frame_s):
         self.plan = dict(actions=np.array(actions,copy=True),observation_pc_s=observation,

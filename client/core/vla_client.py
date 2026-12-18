@@ -22,7 +22,7 @@ from client.core.g1_rtc_archive import CAMERAS
 from client.core.mask_preview import HeadMaskPreview
 from server.models.lingbot_image_profile import ImageProfile
 from client.core.inter_chunk_fuser import InterChunkFuser
-from client.core.g1_limits import limit_predictions
+from client.core.g1_limits import g1_model_state, limit_predictions
 from client.core.intra_chunk_smoother import IntraChunkSmoother
 from client.core.realtime_data_manager import RealtimeDataManager
 from client.core.task_language_manager import TaskLanguageManager
@@ -1116,6 +1116,8 @@ class VLAClient:
 
         language = [self.task_language_manager.get_current_language()]
         obs_state = frame['obs.state']
+        if getattr(self.robot, '_robot_type', None) == 'agibot_g1':
+            obs_state = g1_model_state(obs_state)
 
         infer_data = {
             'type': 'vla_obs',
@@ -1308,6 +1310,10 @@ class VLAClient:
                                 or not info.get('rtc_arm_only') or 'rtc_reversals' not in info
                                 or not np.array_equal(actions[:len(prefix),:14], prefix[:,:14])):
                             raise RuntimeError('RTC response mismatch. Check that the updated G1 server is running.')
+                        if (abs(self.observe_period - 1 / 39) < 1e-8
+                                and not getattr(self.config.controller, 'gripper_delay_steps', 0)
+                                and not getattr(self.config.controller, 'gripper_offset', 0)):
+                            reply['pred_action'] = rtc.filter_gripper(actions, len(prefix))
                         rtc.applied += 1
                         if rtc.applied == 1 or rtc.applied % 100 == 0:
                             self.logger.info('RTC balanced active: prefix=%d applied=%d fallback=%d',

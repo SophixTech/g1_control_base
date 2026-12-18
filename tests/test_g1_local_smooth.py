@@ -95,3 +95,25 @@ def test_guard_only_changes_constrained_joint_and_waits_for_commit():
     assert motion.dispatched_velocity[1] == pytest.approx(.09875)
     with pytest.raises(RuntimeError):
         motion.commit(p, 8000000, .004)
+
+
+@pytest.mark.parametrize("delay_ns", [0, 7417, 7682, 9817, 22500, 45000])
+def test_braking_guard_covers_dispatch_delay_in_both_directions(delay_ns):
+    motion = LocalSmooth()
+    # Previous interval and guard timing from the left J6 braking case.
+    motion.commit(np.zeros(14), 0, .004003847)
+    motion.dispatched_velocity[:2] = [1.221726, -1.221726]
+    motion.velocity[:] = motion.dispatched_velocity
+    previous = motion.dispatched_velocity.copy()
+    previous_dt = motion.interval
+    guard_ns = 4071142
+    zeros = np.zeros(14)
+    target = -previous
+    p = motion.preview(target, zeros, zeros, guard_ns - 1000, 1, .004,
+                       gains=(10., 4., 4., .3), target_acc=zeros)
+    motion.guard_send(p, guard_ns, 3., 10.)
+    motion.commit(p, guard_ns + delay_ns, .004)
+    acceleration = 2 * (motion.dispatched_velocity - previous) / (previous_dt + motion.interval)
+    assert np.max(np.abs(acceleration)) <= 9.5 + 1e-9
+    assert acceleration[0] < 0 < acceleration[1]
+    np.testing.assert_array_equal(p[2:], zeros[2:])

@@ -34,15 +34,16 @@ def test_spawn_worker_history():
 
 
 @pytest.mark.parametrize('accept',[True,False])
-def test_live_client(accept,monkeypatch):
+@pytest.mark.parametrize('fps', [30, 39])
+def test_live_client(accept,monkeypatch,fps):
     history = SdkHistory(mp.get_context('spawn'))
     rtc = LiveRTC(history)
     client = VLAClient.__new__(VLAClient)
     client.logger = logging.getLogger('rtc-test')
     client.live_rtc = rtc
     client.is_control_thread_running = True
-    client.observe_period = 1/30
-    client.config = NS(language=NS(auto_mode=True))
+    client.observe_period = 1/fps
+    client.config = NS(controller=NS(), language=NS(auto_mode=True))
     client._local_join_options = lambda: (.00375,3.,10.,.06,(10.,4.,4.,.3))
     client._request_id = 0
     client.joint_trace = None
@@ -59,6 +60,7 @@ def test_live_client(accept,monkeypatch):
         ext = {}
         if prefix is not None and accept:
             a[:len(prefix),:14] = prefix[:,:14]
+            a[len(prefix)-1,14] = 1.
             ext = dict(rtc_release='balanced',rtc_prefix=len(prefix),rtc_arm_only=True,rtc_reversals=[])
         return dict(meta=sent['meta'],data=dict(pred_action=a,ext=ext))
     client.vla_zmq = NS(sendMessage=send,recvMessage=reply)
@@ -71,7 +73,7 @@ def test_live_client(accept,monkeypatch):
         if i%9 == 0:
             history.gripper(now,.3,.6)
     now = 5128000000
-    rtc.remember(np.full((50,16),.2),4.98,1/30)
+    rtc.remember(np.full((50,16),.2),4.98,1/fps)
     frame['loc_timestamp']=5.115
     if not accept:
         with pytest.raises(RuntimeError,match='RTC response mismatch'):
@@ -82,7 +84,8 @@ def test_live_client(accept,monkeypatch):
     assert sent['obs']['rtc_cycle_s']==pytest.approx(.128)
     assert sent['obs']['rtc_release']=='balanced'
     prefix = sent['obs']['rtc_known_actions']
-    assert prefix.shape==(5,16)
+    assert prefix.shape==((5 if fps == 30 else 6),16)
+    assert rtc.plan["actions"][len(prefix)-1,14] == pytest.approx(.3 if fps == 39 else 1.)
     np.testing.assert_allclose(prefix[0,:14],.1)
     np.testing.assert_allclose(prefix[0,14:],[0.,0.])
     assert prefix[-1,0]>.1
@@ -90,3 +93,23 @@ def test_live_client(accept,monkeypatch):
     history.clear()
     client._request_inference([frame])
     assert 'rtc_known_actions' not in sent['obs']
+
+
+def test_echo_filter_only_at_edge_with_fresh_send(monkeypatch):
+    history = SdkHistory(mp.get_context('spawn'))
+    rtc = LiveRTC(history)
+    now = 1_000_000_000
+    monkeypatch.setattr(time, 'perf_counter_ns', lambda: now)
+    actions = np.zeros((50, 16), np.float32)
+    actions[4:7, 14] = 1
+    actions[4:, 15] = 1
+    actions[11, 14] = 1
+    expected = actions.copy()
+    expected[4:7, 14] = 0
+    assert rtc.filter_gripper(actions, 6) is actions
+    history.gripper(now, 0., 0.)
+    np.testing.assert_equal(rtc.filter_gripper(actions, 6), expected)
+    assert actions[5, 14] == 1
+    assert rtc.filter_gripper(actions[:9], 6)[5, 14] == 1
+    now += 60_000_000
+    assert rtc.filter_gripper(actions, 6) is actions

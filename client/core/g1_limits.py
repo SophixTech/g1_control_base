@@ -9,6 +9,19 @@ MARGIN = np.deg2rad(1.0)
 PLAN_LOW, PLAN_HIGH = LOW + MARGIN, HIGH - MARGIN
 
 
+def g1_model_state(raw_state):
+    """Convert G1 raw gripper feedback to the 0..1 training scale, once per request."""
+    state = np.array(raw_state, dtype=np.float32, copy=True)
+    if state.ndim != 1 or state.size < 16:
+        raise ValueError("Expected G1 arm[14] and gripper[2] observations")
+    grip = state[14:16]
+    if not np.isfinite(grip).all():
+        raise ValueError("Non-finite G1 gripper feedback")
+    # Feedback units are 0..120 even when a nearly open reading is below 1.
+    np.clip(grip / 120.0, 0.0, 1.0, out=grip)
+    return state
+
+
 def limit_predictions(actions):
     """Bound absolute model targets before fitting; leave gripper channels alone."""
     result = np.array(actions, dtype=np.float64, copy=True)

@@ -43,14 +43,21 @@ def _step(q, measured, pos, vel, offset, slope, duration, reference,
     return output, next_reference, effective_velocity
 
 
+# Observed guard-to-SDK delays reached 43.821 us in the G1 trace.
+_GUARD_DELAY_S = 45e-6
+
+
 @njit(cache=True)
 def _guard_send(candidate, previous, last_speed, planned, dt, delta_v, max_vel):
-    """Final command difference guard. No allocation on the normal path."""
+    """Intersect displacement bounds for dispatch now and at the delay budget."""
+    late_dt = dt + _GUARD_DELAY_S
     for j in range(14):
         lo = max(-max_vel, last_speed[j]-delta_v)
         hi = min(max_vel, last_speed[j]+delta_v)
-        lower = max(min(previous[j], PLAN_LOW[j]), previous[j]+lo*dt)
-        upper = min(max(previous[j], PLAN_HIGH[j]), previous[j]+hi*dt)
+        # During braking a later send reduces the actual speed magnitude.
+        # Both bounds are linear in time, so the endpoints cover every delay.
+        lower = max(min(previous[j], PLAN_LOW[j]), previous[j]+max(lo*dt, lo*late_dt))
+        upper = min(max(previous[j], PLAN_HIGH[j]), previous[j]+min(hi*dt, hi*late_dt))
         if lower > upper:
             raise RuntimeError("No feasible G1 arm command within motion limits")
         limited = min(upper, max(lower, candidate[j]))
